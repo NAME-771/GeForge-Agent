@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <defs>
+    <radialGradient id="cbAura" cx="50%" cy="54%" r="48%">
+      <stop offset="0%" stop-color="rgba(148,163,184,0.26)"/>
+      <stop offset="65%" stop-color="rgba(99,102,241,0.12)"/>
+      <stop offset="100%" stop-color="rgba(0,0,0,0)"/>
+    </radialGradient>
+    <radialGradient id="cbBody" cx="34%" cy="24%" r="74%">
+      <stop offset="0%" stop-color="#52586b"/>
+      <stop offset="42%" stop-color="#2b2f3c"/>
+      <stop offset="85%" stop-color="#14161f"/>
+      <stop offset="100%" stop-color="#090a0f"/>
+    </radialGradient>
+    <linearGradient id="cbRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.44)"/>
+      <stop offset="55%" stop-color="rgba(255,255,255,0.08)"/>
+      <stop offset="100%" stop-color="rgba(129,140,248,0.4)"/>
+    </linearGradient>
+    <linearGradient id="cbVisor" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#171923"/>
+      <stop offset="100%" stop-color="#07080c"/>
+    </linearGradient>
+  </defs>
+  <circle cx="60" cy="60" r="54" fill="url(#cbAura)"/>
+  <!-- Sleek Head Pods -->
+  <rect x="17" y="49" width="8" height="19" rx="4" fill="#3f4456" stroke="rgba(255,255,255,0.2)" stroke-width="1"/>
+  <rect x="95" y="49" width="8" height="19" rx="4" fill="#3f4456" stroke="rgba(255,255,255,0.2)" stroke-width="1"/>
+  <!-- Obsidian Porcelain Studio Squircle (matches frame_00 matte gloss sphere!) -->
+  <rect x="22" y="23" width="76" height="74" rx="34" fill="url(#cbBody)" stroke="url(#cbRim)" stroke-width="1.6"/>
+  <!-- Soft Gloss Top Specular -->
+  <ellipse cx="47" cy="34" rx="18" ry="6" fill="rgba(255,255,255,0.24)" transform="rotate(-14 47 34)"/>
+  <!-- Curved Glossy Screen Pill -->
+  <rect x="33" y="45" width="54" height="29" rx="14.5" fill="url(#cbVisor)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
+  <!-- Crisp Expressive Pill Eyes -->
+  <rect x="43.5" y="52.5" width="8.5" height="13.5" rx="4.25" fill="#ffffff"/>
+  <rect x="68" y="52.5" width="8.5" height="13.5" rx="4.25" fill="#ffffff"/>
+  <!-- Soft Pink Studio Cheeks -->
+  <ellipse cx="40.5" cy="65" rx="3.2" ry="1.6" fill="#fda4af" opacity="0.58"/>
+  <ellipse cx="79.5" cy="65" rx="3.2" ry="1.6" fill="#fda4af" opacity="0.58"/>
+</svg>

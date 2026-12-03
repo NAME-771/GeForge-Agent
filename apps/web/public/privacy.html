@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — GeForge Agent</title>
+    <link rel="icon" type="image/png" href="./logo.png" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #0b0e14;
+        --card: #121722;
+        --border: rgba(255, 255, 255, 0.1);
+        --text: #eef2ff;
+        --muted: #9aa5b8;
+        --accent: #3b82f6;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f8fafc;
+          --card: #ffffff;
+          --border: rgba(15, 23, 42, 0.1);
+          --text: #0f172a;
+          --muted: #475569;
+          --accent: #2563eb;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+        padding: 32px 16px 64px;
+      }
+      .wrap {
+        max-width: 780px;
+        margin: 0 auto;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        padding: 32px 28px;
+      }
+      .top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 24px;
+        padding-bottom: 16px;
+        border-bottom: 1px solid var(--border);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        text-decoration: none;
+        color: inherit;
+        font-weight: 700;
+        font-size: 18px;
+      }
+      .brand img {
+        width: 34px;
+        height: 34px;
+        border-radius: 8px;
+      }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      h1 { margin: 0 0 8px; font-size: 28px; }
+      h2 { margin-top: 28px; font-size: 18px; }
+      .meta { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+      ul { padding-left: 20px; }
+      li { margin-bottom: 8px; }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <div class="top">
+        <a class="brand" href="./">
+          <img src="./logo.png" alt="GeForge Agent logo" />
+          <span>GeForge Agent</span>
+        </a>
+        <div style="display:flex; gap:16px; font-size:14px;">
+          <a href="./">Home</a>
+          <a href="./terms.html">Terms</a>
+        </div>
+      </div>
+
+      <h1>Privacy Policy</h1>
+      <div class="meta">Effective Date: December 3, 2026 · Application: GeForge Agent (Windows Desktop)</div>
+
+      <p>
+        GeForge Agent is a local-first Windows AI engineering studio. We respect your privacy and minimize external data collection by running workspaces, databases, and automation tools directly on your computer.
+      </p>
+
+      <h2>1. Data Stored Locally on Your Device</h2>
+      <ul>
+        <li><strong>Local Workspace &amp; Chat History:</strong> Conversations, bot configurations, skills, and tool logs are stored locally inside your Windows user data directory (<code>studio.db</code>).</li>
+        <li><strong>API Keys &amp; Tokens:</strong> Any model provider API keys or OAuth credentials you enter are encrypted locally on your machine using Windows Data Protection API (DPAPI).</li>
+      </ul>
+
+      <h2>2. Google OAuth User Data</h2>
+      <p>
+        When you choose to click <strong>Sign in with Google</strong> inside GeForge Agent, the application requests only basic identity scopes (<code>openid</code>, <code>email</code>, <code>profile</code>) via PKCE loopback flow (<code>http://127.0.0.1</code>):
+      </p>
+      <ul>
+        <li><strong>What we access:</strong> Your name, email address, and profile avatar to display your signed-in account inside the desktop app.</li>
+        <li><strong>How it is stored:</strong> OAuth tokens and profile details are stored locally via Windows DPAPI encryption and can be deleted at any time by clicking <strong>Sign Out</strong>.</li>
+        <li><strong>No selling or sharing:</strong> We do not sell, rent, trade, or transfer your Google user data to third-party advertisers or data brokers.</li>
+      </ul>
+
+      <h2>3. Third-Party Model Providers &amp; MCP Tools</h2>
+      <p>
+        Prompts or code snippets you send to an external AI model provider (such as OpenRouter, Groq, Cerebras, SambaNova, OpenAI, Anthropic, or Google Gemini) are transmitted directly from your device using the provider you selected and remain subject to that provider's privacy terms.
+      </p>
+
+      <h2>4. Data Deletion &amp; Revocation</h2>
+      <p>
+        You may revoke GeForge Agent's Google access at any time from your <a href="https://myaccount.google.com/permissions" target="_blank" rel="noreferrer">Google Account Permissions</a> page or sign out directly inside the desktop app.
+      </p>
+
+      <h2>5. Contact</h2>
+      <p>
+        For privacy questions or support requests, please open an issue on our GitHub repository or contact the project maintainer listed in Google Auth branding.
+      </p>
+    </main>
+  </body>
+</html>

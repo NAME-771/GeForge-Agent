@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <defs>
+    <radialGradient id="kfAura" cx="50%" cy="55%" r="48%">
+      <stop offset="0%" stop-color="rgba(251,146,60,0.34)"/>
+      <stop offset="55%" stop-color="rgba(56,189,248,0.14)"/>
+      <stop offset="100%" stop-color="rgba(0,0,0,0)"/>
+    </radialGradient>
+    <radialGradient id="kfBody" cx="35%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#fed7aa"/>
+      <stop offset="35%" stop-color="#fb923c"/>
+      <stop offset="78%" stop-color="#ea580c"/>
+      <stop offset="100%" stop-color="#7c2d12"/>
+    </radialGradient>
+    <linearGradient id="kfEar" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#9a3412"/>
+    </linearGradient>
+    <linearGradient id="kfVisor" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e2230"/>
+      <stop offset="100%" stop-color="#090b10"/>
+    </linearGradient>
+    <linearGradient id="kfRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.55)"/>
+      <stop offset="50%" stop-color="rgba(251,146,60,0.2)"/>
+      <stop offset="100%" stop-color="rgba(56,189,248,0.45)"/>
+    </linearGradient>
+  </defs>
+  <circle cx="60" cy="62" r="54" fill="url(#kfAura)"/>
+  <!-- Soft luminous tail swirls -->
+  <path d="M26 78 C6 66 6 42 22 40 C18 54 24 65 34 73 Z" fill="url(#kfEar)" opacity="0.94"/>
+  <path d="M94 78 C114 66 114 42 98 40 C102 54 96 65 86 73 Z" fill="url(#kfEar)" opacity="0.94"/>
+  <!-- Rounded sculpted fox ears -->
+  <path d="M26 48 Q19 10 47 26 Q38 38 26 48 Z" fill="url(#kfEar)" stroke="rgba(255,255,255,0.3)" stroke-width="1.1"/>
+  <path d="M94 48 Q101 10 73 26 Q82 38 94 48 Z" fill="url(#kfEar)" stroke="rgba(255,255,255,0.3)" stroke-width="1.1"/>
+  <path d="M30 41 Q26 19 43 28 Z" fill="#38bdf8" opacity="0.72"/>
+  <path d="M90 41 Q94 19 77 28 Z" fill="#38bdf8" opacity="0.72"/>
+  <!-- Glossy 3D Squircle Body -->
+  <rect x="24" y="27" width="72" height="66" rx="31" fill="url(#kfBody)" stroke="url(#kfRim)" stroke-width="1.6"/>
+  <!-- Gloss specular top arc -->
+  <ellipse cx="47" cy="36" rx="16" ry="5.5" fill="rgba(255,255,255,0.34)" transform="rotate(-12 47 36)"/>
+  <!-- Smooth Dark Glass Visor -->
+  <rect x="34" y="45" width="52" height="28" rx="14" fill="url(#kfVisor)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
+  <!-- Expressive Pill Eyes -->
+  <rect x="44" y="52" width="8.5" height="13.5" rx="4.25" fill="#f8fafc"/>
+  <rect x="67.5" y="52" width="8.5" height="13.5" rx="4.25" fill="#f8fafc"/>
+  <!-- Subtle warm cheek glow -->
+  <ellipse cx="40.5" cy="64.5" rx="3.2" ry="1.8" fill="#fb7185" opacity="0.65"/>
+  <ellipse cx="79.5" cy="64.5" rx="3.2" ry="1.8" fill="#fb7185" opacity="0.65"/>
+</svg>

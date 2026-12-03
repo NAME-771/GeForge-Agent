@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <defs>
+    <radialGradient id="goAura" cx="50%" cy="52%" r="50%">
+      <stop offset="0%" stop-color="rgba(56,189,248,0.36)"/>
+      <stop offset="55%" stop-color="rgba(168,85,247,0.18)"/>
+      <stop offset="100%" stop-color="rgba(0,0,0,0)"/>
+    </radialGradient>
+    <linearGradient id="goIridescent" x1="0.1" y1="0.05" x2="0.92" y2="0.95">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="30%" stop-color="#34d399"/>
+      <stop offset="62%" stop-color="#38bdf8"/>
+      <stop offset="86%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <radialGradient id="goDepth" cx="35%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.42)"/>
+      <stop offset="52%" stop-color="rgba(255,255,255,0)"/>
+      <stop offset="100%" stop-color="rgba(9,11,22,0.52)"/>
+    </radialGradient>
+    <linearGradient id="goVisor" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#191d2b"/>
+      <stop offset="100%" stop-color="#07090f"/>
+    </linearGradient>
+  </defs>
+  <circle cx="60" cy="60" r="56" fill="url(#goAura)"/>
+  <circle cx="60" cy="60" r="46" fill="none" stroke="rgba(125,211,252,0.45)" stroke-width="1.2" stroke-dasharray="3 6"/>
+  <!-- Iridescent Glossy Squircle-Orb Body -->
+  <rect x="22" y="22" width="76" height="76" rx="35" fill="url(#goIridescent)" stroke="rgba(255,255,255,0.35)" stroke-width="1.5"/>
+  <rect x="22" y="22" width="76" height="76" rx="35" fill="url(#goDepth)"/>
+  <!-- Gloss specular top -->
+  <ellipse cx="47" cy="33" rx="17" ry="6" fill="rgba(255,255,255,0.42)" transform="rotate(-16 47 33)"/>
+  <!-- Sleek Dark Glass Visor -->
+  <rect x="33" y="45" width="54" height="29" rx="14.5" fill="url(#goVisor)" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
+  <!-- Bright Soft Pill Eyes -->
+  <rect x="43.5" y="52.5" width="8.5" height="13.5" rx="4.25" fill="#ffffff"/>
+  <rect x="68" y="52.5" width="8.5" height="13.5" rx="4.25" fill="#ffffff"/>
+  <!-- Subtle blush -->
+  <ellipse cx="40" cy="65" rx="3" ry="1.6" fill="#fda4af" opacity="0.6"/>
+  <ellipse cx="80" cy="65" rx="3" ry="1.6" fill="#fda4af" opacity="0.6"/>
+</svg>

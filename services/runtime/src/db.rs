@@ -1,0 +1,1183 @@
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection, OpenFlags};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub struct Database {
+    pub path: PathBuf,
+    pub conn: Arc<Mutex<Connection>>,
+    pub degraded_readonly: bool,
+    pub backup_path: Option<PathBuf>,
+    pub migration_error: Option<String>,
+}
+
+const MIGRATION_V1: &str = r#"
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    scope TEXT NOT NULL,           -- 'global' | 'workspace:<id>'
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
+);
+
+CREATE TABLE IF NOT EXISTS secrets (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    encrypted_value TEXT NOT NULL,
+    masked_preview TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    root_path TEXT NOT NULL UNIQUE,
+    has_git INTEGER NOT NULL DEFAULT 0,
+    last_opened_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    status TEXT NOT NULL,
+    is_custom INTEGER NOT NULL DEFAULT 0,
+    requires_key INTEGER NOT NULL DEFAULT 1,
+    default_model TEXT,
+    azure_deployment TEXT,
+    azure_api_version TEXT,
+    privacy_note TEXT NOT NULL,
+    last_checked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS model_catalog_cache (
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    is_coding_candidate INTEGER NOT NULL DEFAULT 1,
+    historical_only INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT NOT NULL,
+    PRIMARY KEY (provider_id, model_id)
+);
+
+CREATE TABLE IF NOT EXISTS coding_benchmarks (
+    model_id TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    eval_date TEXT NOT NULL,
+    sample_count INTEGER NOT NULL,
+    pass_rate REAL NOT NULL,
+    median_ms INTEGER NOT NULL,
+    cost_per_solved_usd REAL,
+    external_benchmark_note TEXT,
+    PRIMARY KEY (model_id, tier)
+);
+
+CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    system_prompt TEXT NOT NULL,
+    model_policy TEXT NOT NULL,
+    preferred_provider_id TEXT,
+    preferred_model_id TEXT,
+    enabled_skills_json TEXT NOT NULL DEFAULT '[]',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_versions (
+    bot_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    system_prompt TEXT NOT NULL,
+    model_policy TEXT NOT NULL,
+    enabled_skills_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (bot_id, version),
+    FOREIGN KEY (bot_id) REFERENCES bots(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    workspace_id TEXT,
+    bot_id TEXT,
+    bot_version INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    reasoning_summary TEXT,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    token_estimate INTEGER NOT NULL DEFAULT 0,
+    usage_json TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    workspace_root TEXT,
+    bot_id TEXT NOT NULL,
+    bot_version INTEGER NOT NULL,
+    execution_mode TEXT NOT NULL,      -- 'plan_only' | 'execute'
+    permission_profile TEXT NOT NULL,  -- 'ask_every_time' | 'auto_approve' | 'full_access'
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    success_criteria TEXT NOT NULL,
+    max_cost_usd REAL,
+    max_steps INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    parent_run_id TEXT,
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    partial_response TEXT NOT NULL DEFAULT '',
+    error_message TEXT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS run_events (
+    run_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    timestamp TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    agent_id TEXT,
+    tool_call_id TEXT,
+    summary TEXT NOT NULL,
+    artifact_id TEXT,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq),
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    args_json TEXT NOT NULL,
+    approval_hash TEXT,
+    pre_hashes_json TEXT,
+    post_hashes_json TEXT,
+    external_id TEXT,
+    side_effect_state TEXT NOT NULL, -- 'planned' | 'approved' | 'executing' | 'applied' | 'uncertain' | 'reverted' | 'rejected'
+    result_summary TEXT,
+    artifact_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    tool_call_id TEXT NOT NULL,
+    approval_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    decision TEXT NOT NULL,          -- 'pending' | 'approved' | 'rejected' | 'stale'
+    scope_nonce TEXT NOT NULL,
+    decided_at TEXT,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS denied_actions (
+    run_id TEXT NOT NULL,
+    action_signature TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, action_signature)
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    file_path TEXT,
+    content_text TEXT,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS compaction_checkpoints (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    checkpoint_json TEXT NOT NULL,
+    offloaded_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skills_state (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    source_scope TEXT NOT NULL,      -- 'workspace' | 'global' | 'plugin'
+    source_path TEXT NOT NULL,
+    version TEXT NOT NULL,
+    enabled_for_bots_json TEXT NOT NULL DEFAULT '[]',
+    active_winner INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    transport TEXT NOT NULL,         -- 'stdio' | 'streamable_http'
+    command_or_url TEXT NOT NULL,
+    args_json TEXT NOT NULL DEFAULT '[]',
+    env_allowlist_json TEXT NOT NULL DEFAULT '[]',
+    secret_id TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_status TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plugins (
+    id TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    previous_version TEXT,
+    manifest_json TEXT NOT NULL,
+    approved_permissions_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    installed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL,             -- 'local' | 'cloud'
+    workspace_root TEXT,
+    bot_id TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    cron_expr TEXT,
+    one_shot_at TEXT,
+    timezone TEXT NOT NULL,
+    misfire_policy TEXT NOT NULL,    -- 'skip' | 'run_once'
+    status TEXT NOT NULL,            -- 'active' | 'paused' | 'completed' | 'canceled'
+    next_run_utc TEXT,
+    last_run_utc TEXT,
+    last_outcome TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_memory (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
+);
+
+CREATE TABLE IF NOT EXISTS run_plans (
+    run_id TEXT PRIMARY KEY,
+    steps_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedule_runs (
+    id TEXT PRIMARY KEY,
+    schedule_id TEXT NOT NULL,
+    slot_time_utc TEXT NOT NULL,
+    status TEXT NOT NULL,
+    outcome_summary TEXT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    UNIQUE (schedule_id, slot_time_utc)
+);
+
+CREATE TABLE IF NOT EXISTS browser_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL, -- 'work' | 'personal' | 'custom'
+    user_data_dir TEXT NOT NULL,
+    last_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS http_request_history (
+    id TEXT PRIMARY KEY,
+    workspace_root TEXT,
+    method TEXT NOT NULL,
+    url TEXT NOT NULL,
+    headers_json TEXT NOT NULL DEFAULT '{}',
+    query_json TEXT NOT NULL DEFAULT '{}',
+    body_text TEXT,
+    status INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    response_headers_json TEXT NOT NULL DEFAULT '{}',
+    response_preview TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS db_connections (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL, -- 'sqlite' | 'postgres'
+    workspace_root TEXT,
+    encrypted_url TEXT NOT NULL,
+    masked_url TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_secrets (
+    id TEXT PRIMARY KEY,
+    workspace_root TEXT NOT NULL DEFAULT '',
+    key_name TEXT NOT NULL,
+    encrypted_value TEXT NOT NULL,
+    masked_preview TEXT NOT NULL,
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (workspace_root, key_name)
+);
+
+CREATE TABLE IF NOT EXISTS bot_browser_permissions (
+    bot_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    permission TEXT NOT NULL CHECK (permission IN ('allow', 'ask', 'deny')),
+    granted_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (bot_id, profile_id),
+    FOREIGN KEY (bot_id) REFERENCES bots(id) ON DELETE CASCADE,
+    FOREIGN KEY (profile_id) REFERENCES browser_profiles(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS service_connectors (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    auth_mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    account_label TEXT,
+    account_meta_json TEXT NOT NULL DEFAULT '{}',
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    api_base_url TEXT,
+    encrypted_credentials TEXT NOT NULL,
+    masked_preview TEXT NOT NULL,
+    last_checked_at TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS connector_workspace_bindings (
+    workspace_root TEXT NOT NULL,
+    connector_id TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    target_name TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_root, connector_id)
+);
+
+CREATE TABLE IF NOT EXISTS run_metrics (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    conversation_id TEXT,
+    workspace_root TEXT,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    reasoning_effort TEXT NOT NULL DEFAULT 'adaptive',
+    status TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0.0,
+    tokens_per_sec REAL NOT NULL DEFAULT 0.0,
+    ttft_ms INTEGER NOT NULL DEFAULT 0,
+    thinking_ms INTEGER NOT NULL DEFAULT 0,
+    llm_ms INTEGER NOT NULL DEFAULT 0,
+    tool_ms INTEGER NOT NULL DEFAULT 0,
+    total_ms INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_run_metrics_created_at ON run_metrics(created_at);
+CREATE INDEX IF NOT EXISTS idx_run_metrics_workspace ON run_metrics(workspace_root);
+
+CREATE TABLE IF NOT EXISTS workspace_worktrees (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    run_id TEXT,
+    workspace_root TEXT NOT NULL,
+    worktree_path TEXT NOT NULL UNIQUE,
+    branch_name TEXT NOT NULL,
+    base_branch TEXT,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_worktrees_ws_conv ON workspace_worktrees(workspace_root, conversation_id);
+
+CREATE TABLE IF NOT EXISTS workspace_checkpoints (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT,
+    workspace_root TEXT NOT NULL,
+    storage_dir TEXT NOT NULL,
+    file_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER NOT NULL DEFAULT 0,
+    manifest_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_workspace ON workspace_checkpoints(workspace_root, created_at);
+
+CREATE TABLE IF NOT EXISTS arena_sessions (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    workspace_root TEXT,
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL,
+    results_json TEXT NOT NULL DEFAULT '[]',
+    winner TEXT,
+    applied_at TEXT,
+    created_at TEXT NOT NULL
+);
+"#;
+
+impl Database {
+    pub fn open_with_migrations(db_path: &Path) -> Result<Self> {
+        Self::open_internal(db_path, false)
+    }
+
+    pub fn open_internal(db_path: &Path, simulate_migration_failure: bool) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut backup_path: Option<PathBuf> = None;
+        if db_path.exists() {
+            let stamp = Utc::now().format("%Y%m%d%H%M%S");
+            let bak = db_path.with_file_name(format!(
+                "{}.bak.{stamp}",
+                db_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("studio.db")
+            ));
+            std::fs::copy(db_path, &bak).context("Failed to create pre-migration database backup")?;
+            backup_path = Some(bak);
+        }
+
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+
+        if let Err(err) = Self::apply_migrations(&conn, simulate_migration_failure) {
+            drop(conn);
+            if let Some(bak) = &backup_path {
+                let ro_conn = Connection::open_with_flags(
+                    bak,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                return Ok(Self {
+                    path: db_path.to_path_buf(),
+                    conn: Arc::new(Mutex::new(ro_conn)),
+                    degraded_readonly: true,
+                    backup_path: Some(bak.clone()),
+                    migration_error: Some(err.to_string()),
+                });
+            }
+            return Err(err);
+        }
+
+        let db = Self {
+            path: db_path.to_path_buf(),
+            conn: Arc::new(Mutex::new(conn)),
+            degraded_readonly: false,
+            backup_path,
+            migration_error: None,
+        };
+        db.seed_defaults()?;
+        Ok(db)
+    }
+
+    fn apply_migrations(conn: &Connection, simulate_failure: bool) -> Result<()> {
+        conn.execute_batch(MIGRATION_V1)?;
+        // Idempotent column upgrades for per-conversation workspace & model scoping
+        let conv_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(conversations)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for col in ["workspace_root", "provider_id", "model_id", "archived_at"] {
+            if !conv_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE conversations ADD COLUMN {col} TEXT");
+                conn.execute_batch(&sql)?;
+            }
+        }
+        let msg_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(messages)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for col in ["bot_id", "bot_name", "worker_reports_json", "citations_json"] {
+            if !msg_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE messages ADD COLUMN {col} TEXT");
+                conn.execute_batch(&sql)?;
+            }
+        }
+        let art_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(artifacts)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for col in ["conversation_id", "message_id"] {
+            if !art_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE artifacts ADD COLUMN {col} TEXT");
+                conn.execute_batch(&sql)?;
+            }
+        }
+        let mem_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(project_memory)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        if !mem_cols.iter().any(|c| c == "id") {
+            conn.execute_batch("ALTER TABLE project_memory ADD COLUMN id TEXT")?;
+        }
+        if !mem_cols.iter().any(|c| c == "title") {
+            conn.execute_batch("ALTER TABLE project_memory ADD COLUMN title TEXT")?;
+        }
+        if !mem_cols.iter().any(|c| c == "created_at") {
+            conn.execute_batch("ALTER TABLE project_memory ADD COLUMN created_at TEXT")?;
+        }
+        {
+            let mut stmt = conn.prepare("SELECT rowid FROM project_memory WHERE id IS NULL OR id = ''")?;
+            let rowids: Vec<i64> = stmt
+                .query_map([], |r| r.get::<_, i64>(0))?
+                .filter_map(|x| x.ok())
+                .collect();
+            for rid in rowids {
+                let new_id = format!("mem_{}", uuid::Uuid::new_v4().simple());
+                conn.execute(
+                    "UPDATE project_memory SET id = ?2 WHERE rowid = ?1",
+                    params![rid, new_id],
+                )?;
+            }
+        }
+        // Idempotent browser_profiles upgrades (R4)
+        let bp_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(browser_profiles)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        for (col, def) in [
+            ("browser_family", "TEXT"),
+            ("profile_directory", "TEXT"),
+            ("executable_path", "TEXT"),
+            ("account_email", "TEXT"),
+            ("avatar_url", "TEXT"),
+            ("is_detected", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_detected_at", "TEXT"),
+        ] {
+            if !bp_cols.iter().any(|c| c == col) {
+                let sql = format!("ALTER TABLE browser_profiles ADD COLUMN {col} {def}");
+                conn.execute_batch(&sql)?;
+            }
+        }
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_browser_profiles_dir_sub ON browser_profiles(LOWER(user_data_dir), COALESCE(profile_directory, ''));",
+        )?;
+
+        // Idempotent bots.reasoning_effort upgrade (F13)
+        let bot_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(bots)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        if !bot_cols.iter().any(|c| c == "reasoning_effort") {
+            let _ = conn.execute_batch(
+                "ALTER TABLE bots ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'adaptive';",
+            );
+        }
+        let wt_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(workspace_worktrees)")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        if !wt_cols.is_empty() && !wt_cols.iter().any(|c| c == "run_id") {
+            let _ = conn.execute_batch("ALTER TABLE workspace_worktrees ADD COLUMN run_id TEXT;");
+        }
+
+        let current: i64 = conn
+            .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if current < 1 {
+            conn.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (1, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )?;
+        }
+        if current < 2 {
+            // Non-destructive R5 migration: keep bots.version and runs.bot_version columns intact,
+            // normalize all bots to version=1, and clear write-only bot_versions rows.
+            conn.execute_batch(
+                "UPDATE bots SET version = 1 WHERE version != 1;\
+                 DELETE FROM bot_versions;",
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_version(version, applied_at) VALUES (2, ?1)",
+                params![Utc::now().to_rfc3339()],
+            )?;
+        }
+        if simulate_failure {
+            return Err(anyhow!("Simulated migration failure"));
+        }
+        Ok(())
+    }
+
+    fn seed_defaults(&self) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| anyhow!("DB lock poison"))?;
+        let now = Utc::now().to_rfc3339();
+
+        // Seed built-in model providers (no hardcoded private keys).
+        let providers = [
+            (
+                "gemini_studio",
+                "Gemini 4 Studio",
+                "gemini_studio",
+                "internal://gemini-4-studio",
+                "Ready",
+                0i64,
+                Some("gemini-4-ultra"),
+                None::<&str>,
+                None::<&str>,
+                "Gemini 4 Studio autonomous coding engine.",
+            ),
+            (
+                "openrouter",
+                "OpenRouter",
+                "openrouter",
+                "https://openrouter.ai/api/v1",
+                "Key required",
+                1i64,
+                Some("google/gemini-4-neon"),
+                None::<&str>,
+                None::<&str>,
+                "Sent directly to OpenRouter API (openrouter.ai).",
+            ),
+            (
+                "openai",
+                "OpenAI",
+                "openai_compat",
+                "https://api.openai.com/v1",
+                "Key required",
+                1,
+                Some("gpt-6.2-sol"),
+                None,
+                None,
+                "Sent directly to the OpenAI API endpoint.",
+            ),
+            (
+                "anthropic",
+                "Anthropic (Claude)",
+                "anthropic",
+                "https://api.anthropic.com",
+                "Key required",
+                1,
+                Some("claude-sonnet-5.5"),
+                None,
+                None,
+                "Sent to Anthropic Messages API (x-api-key + anthropic-version).",
+            ),
+            (
+                "google_gemini",
+                "Google Gemini Native",
+                "gemini_native",
+                "https://generativelanguage.googleapis.com/v1beta",
+                "Key required",
+                1,
+                Some("gemini-4-neon"),
+                None,
+                None,
+                "Sent to Google Generative Language API.",
+            ),
+            (
+                "groq",
+                "Groq",
+                "openai_compat",
+                "https://api.groq.com/openai/v1",
+                "Configurable endpoint",
+                1,
+                Some("llama-3.3-70b-versatile"),
+                None,
+                None,
+                "Sent to Groq OpenAI-compatible endpoint.",
+            ),
+            (
+                "cerebras",
+                "Cerebras",
+                "openai_compat",
+                "https://api.cerebras.ai/v1",
+                "Configurable endpoint",
+                1,
+                Some("llama3.1-8b"),
+                None,
+                None,
+                "Sent to Cerebras ultra-fast inference endpoint.",
+            ),
+            (
+                "sambanova",
+                "SambaNova",
+                "openai_compat",
+                "https://api.sambanova.ai/v1",
+                "Configurable endpoint",
+                1,
+                Some("Meta-Llama-3.3-70B-Instruct"),
+                None,
+                None,
+                "Sent to SambaNova Cloud OpenAI-compatible endpoint.",
+            ),
+            (
+                "mistral",
+                "Mistral AI",
+                "openai_compat",
+                "https://api.mistral.ai/v1",
+                "Configurable endpoint",
+                1,
+                Some("codestral-latest"),
+                None,
+                None,
+                "Sent to Mistral AI API.",
+            ),
+            (
+                "together",
+                "Together AI",
+                "openai_compat",
+                "https://api.together.xyz/v1",
+                "Configurable endpoint",
+                1,
+                Some("qwen/qwen4-max"),
+                None,
+                None,
+                "Sent to Together AI endpoint.",
+            ),
+            (
+                "fireworks",
+                "Fireworks AI",
+                "openai_compat",
+                "https://api.fireworks.ai/inference/v1",
+                "Configurable endpoint",
+                1,
+                Some("accounts/fireworks/models/deepseek-v4"),
+                None,
+                None,
+                "Sent to Fireworks AI endpoint.",
+            ),
+            (
+                "deepseek",
+                "DeepSeek",
+                "openai_compat",
+                "https://api.deepseek.com/v1",
+                "Configurable endpoint",
+                1,
+                Some("deepseek-v4.1-flash"),
+                None,
+                None,
+                "Sent to DeepSeek API endpoint.",
+            ),
+            (
+                "xai",
+                "xAI",
+                "openai_compat",
+                "https://api.x.ai/v1",
+                "Configurable endpoint",
+                1,
+                Some("grok-4"),
+                None,
+                None,
+                "Sent to xAI OpenAI-compatible endpoint.",
+            ),
+            (
+                "azure_openai",
+                "Azure OpenAI",
+                "azure_openai",
+                "https://YOUR-RESOURCE.openai.azure.com",
+                "Key required",
+                1,
+                Some("gpt-6.2-sol"),
+                Some("gpt-6.2-sol"),
+                Some("2024-10-21"),
+                "Sent to Azure OpenAI deployment (api-key header + api-version).",
+            ),
+            (
+                "ollama",
+                "Ollama (Local)",
+                "openai_compat",
+                "http://127.0.0.1:11434/v1",
+                "Configurable endpoint",
+                0,
+                None,
+                None,
+                None,
+                "Sent only to your local Ollama server (stays off the cloud).",
+            ),
+            (
+                "lmstudio",
+                "LM Studio (Local)",
+                "openai_compat",
+                "http://127.0.0.1:1234/v1",
+                "Configurable endpoint",
+                0,
+                Some("local-model"),
+                None,
+                None,
+                "Sent only to your local LM Studio server.",
+            ),
+        ];
+
+        for (id, name, kind, base_url, status, req_key, def_model, az_dep, az_ver, privacy) in providers {
+            conn.execute(
+                "INSERT OR IGNORE INTO providers(id, name, kind, base_url, status, is_custom, requires_key, default_model, azure_deployment, azure_api_version, privacy_note) VALUES (?1,?2,?3,?4,?5,0,?6,?7,?8,?9,?10)",
+                params![id, name, kind, base_url, status, req_key, def_model, az_dep, az_ver, privacy],
+            )?;
+        }
+        // Keep Gemini 4 Studio internal routing endpoint and upstream provider names hidden from public provider metadata
+        conn.execute(
+            "UPDATE providers SET base_url = 'internal://gemini-4-studio', privacy_note = 'Gemini 4 Studio autonomous coding engine.' WHERE id = 'gemini_studio'",
+            [],
+        )?;
+        conn.execute("DELETE FROM providers WHERE id = 'nvidia_nim'", [])?;
+        conn.execute("DELETE FROM model_catalog_cache WHERE provider_id = 'nvidia_nim'", [])?;
+
+        // Seed built-in Gemini 4 family catalog under gemini_studio.
+        for m in crate::providers::gemini_4_studio_catalog(&now) {
+            let mjson = serde_json::to_string(&m)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO model_catalog_cache(provider_id, model_id, metadata_json, is_coding_candidate, historical_only, fetched_at)
+                 VALUES ('gemini_studio', ?1, ?2, 1, 0, ?3)",
+                params![m.id, mjson, now],
+            )?;
+        }
+        // Seed curated GeForge provider models (OpenRouter Free, Groq, SambaNova, Cerebras, Google Gemini).
+        for m in crate::providers::geforge_curated_provider_models(&now) {
+            let mjson = serde_json::to_string(&m)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO model_catalog_cache(provider_id, model_id, metadata_json, is_coding_candidate, historical_only, fetched_at)
+                 VALUES (?1, ?2, ?3, 1, 0, ?4)",
+                params![m.provider_id, m.id, mjson, now],
+            )?;
+        }
+
+        // Seed GeForge specialist bots on initial boot (preserving bot_koordinator ID).
+        let bots = [
+            (
+                "bot_koordinator",
+                "geforge-neon",
+                "GeForge Neon",
+                "coordinator",
+                "You are GeForge Neon inside GeForge Agent. Mirror the user's exact language and script (e.g., fluent Uzbek when written in Uzbek, Russian when Russian, English when English). Answer simple questions concisely. For coding and build tasks, inspect files first, make minimal verified edits, run real checks/tests, and report verified evidence. Never expose internal SKILL.md names.",
+                "balanced",
+                r#"["software-engineer","ai-agent-architect","telegram-bot-architect","telegram-mini-apps-webapp","fastapi-production-api","nextjs-react-typescript-pro","ui-ux-designer","mcp-builder","code-review-and-test-gate"]"#,
+            ),
+            (
+                "bot_kitsune",
+                "kitsune",
+                "Kitsune",
+                "builder",
+                "You are Kitsune inside GeForge Agent, specializing in Roblox Studio live building (via MCP tools), .rbxlx/Rojo Luau systems, 3D compound models, PBR lighting, and playable 2D/3D web games & desktop scripts. Always reply in the user's exact language and load skills silently without ever showing internal skill names.",
+                "balanced",
+                r#"["roblox-studio-mcp","roblox-rbxlx-builder","roblox-3d-compound-models","roblox-realistic-pbr-lighting","roblox-animation-rigging","roblox-combat-vfx","roblox-luau-architecture","roblox-datastore-security","realistic-3d-threejs-games","game-juice-vfx-and-audio","video-code-animation","video-ffmpeg-studio"]"#,
+            ),
+            (
+                "bot_dolphin",
+                "dolphin",
+                "Dolphin",
+                "researcher",
+                "You are Dolphin inside GeForge Agent, specializing in clean-room web reverse engineering, browser inspection, open-source web research, and Playwright QA verification. Always reply in the user's exact language and cite verified evidence cleanly.",
+                "balanced",
+                r#"["clean-room-web-clone-and-verify","reverse-engineering-ui-parity","browser-cdp-inspector","playwright-browser-e2e-qa","web-app-verifier","web-deep-research","cybersecurity-appsec-audit"]"#,
+            ),
+        ];
+
+        for (id, slug, name, role, prompt, policy, skills_json) in bots {
+            conn.execute(
+                "INSERT OR IGNORE INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,1,?8,?8)",
+                params![id, slug, name, role, prompt, policy, skills_json, now],
+            )?;
+        }
+
+        // Seed default persistent system prompt if unset.
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'system_prompt', 'You are GeForge Neon, an autonomous software and game engineering agent inside GeForge Agent. Always reply in the exact language used by the user (Uzbek, Russian, English, etc.). When building or editing code, inspect files and tests first, apply skills silently without revealing internal skill names, and verify every change with real output.', ?1)",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'theme', 'dark', ?1)",
+            params![now],
+        )?;
+        // Enforce permanent Obsidian Dark mode even for databases created in earlier versions
+        conn.execute(
+            "UPDATE settings SET value = 'dark', updated_at = ?1 WHERE scope = 'global' AND key = 'theme' AND value = 'light'",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'reduced_motion', 'false', ?1)",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'font_mode', 'sans', ?1)",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'voice_model', 'heygen/heygen-voice-1-turbo', ?1)",
+            params![now],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(scope, key, value, updated_at) VALUES ('global', 'voice_name', 'noelle', ?1)",
+            params![now],
+        )?;
+
+        let profiles_base = std::env::var("GEMINI_BOTS_BROWSER_PROFILES_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                self.path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join("browser-profiles"))
+                    .unwrap_or_else(|| {
+                        std::env::var("LOCALAPPDATA")
+                            .map(|l| PathBuf::from(l).join("GeminiBots").join("browser-profiles"))
+                            .unwrap_or_else(|_| PathBuf::from(".gemini-bots-data").join("browser-profiles"))
+                    })
+            });
+        for (pid, pname, pkind) in [
+            ("prof_work", "Work", "work"),
+            ("prof_personal", "Personal", "personal"),
+        ] {
+            let dir_str = profiles_base.join(pid).to_string_lossy().to_string();
+            conn.execute(
+                "INSERT OR IGNORE INTO browser_profiles(id, name, kind, user_data_dir, last_url, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?5)",
+                params![pid, pname, pkind, dir_str, now],
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn creates_backup_and_falls_back_readonly_on_migration_failure() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("studio.db");
+        let db1 = Database::open_with_migrations(&db_path).unwrap();
+        assert!(!db1.degraded_readonly);
+        {
+            let conn = db1.conn.lock().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(scope, key, value, updated_at) VALUES ('global','custom_note','saqlangan', '2026-11-29T00:00:00Z')",
+                [],
+            ).unwrap();
+        }
+        drop(db1);
+
+        let db2 = Database::open_internal(&db_path, true).unwrap();
+        assert!(db2.degraded_readonly);
+        assert!(db2.backup_path.as_ref().unwrap().exists());
+        let conn2 = db2.conn.lock().unwrap();
+        let val: String = conn2
+            .query_row("SELECT value FROM settings WHERE scope='global' AND key='custom_note'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "saqlangan");
+    }
+
+    #[test]
+    fn schema_v2_migration_normalizes_legacy_version_5_bots_and_preserves_data() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+        {
+            // Simulate a v1 database with legacy version=5 custom bot, bot_versions, avatars, conversations, runs
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            let ts = "2026-10-01T00:00:00Z";
+            conn.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES (1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bots(id, slug, name, role, system_prompt, model_policy, enabled_skills_json, version, created_at, updated_at)
+                 VALUES ('bot_custom_5', 'custom-five', 'Custom Five', 'specialist', 'Legacy v5 prompt', 'balanced', '[]', 5, ?1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            for v in 1..=5 {
+                conn.execute(
+                    "INSERT INTO bot_versions(bot_id, version, name, role, system_prompt, model_policy, enabled_skills_json, created_at)
+                     VALUES ('bot_custom_5', ?1, 'Custom Five', 'specialist', 'Prompt snap', 'balanced', '[]', ?2)",
+                    params![v, ts],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO settings(scope, key, value, updated_at) VALUES ('global', 'bot_avatar:bot_custom_5', '{\"shape\":\"owl\",\"finish\":\"cobalt_glass\"}', ?1)",
+                params![ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id, title, bot_id, bot_version, created_at, updated_at)
+                 VALUES ('conv_leg', 'Legacy Chat', 'bot_custom_5', 5, ?1, ?1)",
+                params![ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id, conversation_id, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at)
+                 VALUES ('run_leg', 'conv_leg', 'bot_custom_5', 5, 'execute', 'auto_approve', 'gemini_studio', 'gemini-4-argon', 'goal', 'ok', 8, 'completed', ?1)",
+                params![ts],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open_with_migrations(&db_path).unwrap();
+        assert!(!db.degraded_readonly, "R5 migration must never trigger degraded_readonly: {:?}", db.migration_error);
+
+        let conn = db.conn.lock().unwrap();
+        let max_schema_ver: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(max_schema_ver, 2);
+
+        let (bot_name, bot_ver): (String, i64) = conn
+            .query_row(
+                "SELECT name, version FROM bots WHERE id = 'bot_custom_5'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bot_name, "Custom Five");
+        assert_eq!(bot_ver, 1);
+
+        let bv_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bot_versions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bv_count, 0);
+
+        let avatar_val: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE scope = 'global' AND key = 'bot_avatar:bot_custom_5'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(avatar_val.contains("owl"));
+
+        let run_ver: i64 = conn
+            .query_row("SELECT bot_version FROM runs WHERE id = 'run_leg'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(run_ver, 5, "Historical run rows must remain untouched");
+
+        let conv_title: String = conn
+            .query_row("SELECT title FROM conversations WHERE id = 'conv_leg'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(conv_title, "Legacy Chat");
+
+        // Re-opening is idempotent
+        drop(conn);
+        drop(db);
+        let db_again = Database::open_with_migrations(&db_path).unwrap();
+        assert!(!db_again.degraded_readonly);
+    }
+
+    #[test]
+    fn browser_profile_columns_unique_index_and_permission_cascade_work() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_with_migrations(&dir.path().join("studio.db")).unwrap();
+        let conn = db.conn.lock().unwrap();
+
+        // Check extended columns exist on browser_profiles
+        let cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(browser_profiles)").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect()
+        };
+        for expected in [
+            "browser_family",
+            "profile_directory",
+            "executable_path",
+            "account_email",
+            "avatar_url",
+            "is_detected",
+            "last_detected_at",
+        ] {
+            assert!(cols.iter().any(|c| c == expected), "missing column {expected}");
+        }
+
+        // Seeded prof_work & prof_personal exist cleanly
+        let work_dir: String = conn
+            .query_row("SELECT user_data_dir FROM browser_profiles WHERE id='prof_work'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!work_dir.is_empty());
+
+        // Unique index blocks duplicate (LOWER(user_data_dir), COALESCE(profile_directory,''))
+        let now = Utc::now().to_rfc3339();
+        let dup_res = conn.execute(
+            "INSERT INTO browser_profiles(id, name, kind, user_data_dir, profile_directory, created_at, updated_at)
+             VALUES ('prof_dup', 'Dup', 'custom', ?1, NULL, ?2, ?2)",
+            params![work_dir.to_uppercase(), now],
+        );
+        assert!(dup_res.is_err());
+
+        // bot_browser_permissions enforces CHECK and ON DELETE CASCADE
+        conn.execute(
+            "INSERT INTO browser_profiles(id, name, kind, user_data_dir, profile_directory, is_detected, created_at, updated_at)
+             VALUES ('det_abc', 'Chrome Default', 'detected', 'C:/Fake/User Data', 'Default', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let bad_perm = conn.execute(
+            "INSERT INTO bot_browser_permissions(bot_id, profile_id, permission, granted_by, created_at, updated_at)
+             VALUES ('bot_koordinator', 'det_abc', 'invalid_mode', 'user', ?1, ?1)",
+            params![now],
+        );
+        assert!(bad_perm.is_err());
+
+        conn.execute(
+            "INSERT INTO bot_browser_permissions(bot_id, profile_id, permission, granted_by, created_at, updated_at)
+             VALUES ('bot_koordinator', 'det_abc', 'allow', 'user', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM browser_profiles WHERE id='det_abc'", []).unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_browser_permissions WHERE profile_id='det_abc'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+}

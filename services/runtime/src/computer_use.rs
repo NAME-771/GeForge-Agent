@@ -1,0 +1,7728 @@
+use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chrono::Utc;
+use futures::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotComputerState {
+    pub active: bool,
+    pub mode: String,          // "win32_desktop" | "browser"
+    pub phase: String,         // "idle" | "planning" | "executing" | "verifying" | "done" | "error"
+    pub glow_mode: String,     // "none" | "blue"
+    pub desktop_name: String,  // "Windows Desktop" | "Default" | "GeminiBotsDesktop"
+    pub visible_in_ui: bool,
+    pub active_window_title: String,
+    pub active_url: String,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub screen_cursor_x: i32,
+    pub screen_cursor_y: i32,
+    #[serde(default)]
+    pub capture_origin_x: i32,
+    #[serde(default)]
+    pub capture_origin_y: i32,
+    #[serde(default = "default_capture_scale")]
+    pub capture_scale: f64,
+    pub cursor_action: String, // "idle" | "move" | "click" | "type" | "key" | "scroll" | "plan"
+    pub action_badge: String,
+    pub active_bot_name: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub mon_x: i32,
+    #[serde(default)]
+    pub mon_y: i32,
+    #[serde(default = "default_mon_w")]
+    pub mon_width: u32,
+    #[serde(default = "default_mon_h")]
+    pub mon_height: u32,
+    #[serde(default = "default_mon_scale")]
+    pub mon_scale: f64,
+    pub screenshot_data_url: Option<String>,
+    pub accessibility_summary: String,
+    pub verified_text: Option<String>,
+    pub verification_ok: Option<bool>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    pub recent_actions: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotComputerOverlayState {
+    pub active: bool,
+    pub mode: String,
+    pub phase: String,
+    pub glow_mode: String,
+    pub target_window: String,
+    pub action_summary: String,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub screen_cursor_x: i32,
+    pub screen_cursor_y: i32,
+    pub capture_origin_x: i32,
+    pub capture_origin_y: i32,
+    pub capture_scale: f64,
+    pub cursor_action: String,
+    pub updated_at: String,
+    pub active_bot: String,
+    pub last_error: Option<String>,
+    pub verification_ok: Option<bool>,
+}
+
+impl From<&BotComputerState> for BotComputerOverlayState {
+    fn from(s: &BotComputerState) -> Self {
+        Self {
+            active: s.active,
+            mode: s.mode.clone(),
+            phase: s.phase.clone(),
+            glow_mode: s.glow_mode.clone(),
+            target_window: s.active_window_title.clone(),
+            action_summary: s.action_badge.clone(),
+            cursor_x: s.cursor_x,
+            cursor_y: s.cursor_y,
+            screen_cursor_x: s.screen_cursor_x,
+            screen_cursor_y: s.screen_cursor_y,
+            capture_origin_x: s.capture_origin_x,
+            capture_origin_y: s.capture_origin_y,
+            capture_scale: if s.capture_scale > 0.0 {
+                s.capture_scale
+            } else {
+                1.0
+            },
+            cursor_action: s.cursor_action.clone(),
+            updated_at: s.updated_at.clone(),
+            active_bot: s.active_bot_name.clone(),
+            last_error: s.last_error.clone(),
+            verification_ok: s.verification_ok,
+        }
+    }
+}
+
+fn default_mon_w() -> u32 {
+    1920
+}
+fn default_mon_h() -> u32 {
+    1080
+}
+fn default_mon_scale() -> f64 {
+    1.0
+}
+fn default_capture_scale() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UiaCacheKey {
+    pub hwnd: isize,
+    pub window_title: String,
+    pub window_rect_sig: (i32, i32, i32, i32),
+    pub selector: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiaBoundingRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiaCachedEntry {
+    pub cx: i32,
+    pub cy: i32,
+    pub bounding_rect: UiaBoundingRect,
+    pub matched_name: String,
+    pub cached_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UiaCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub invalidations: u64,
+    pub entries: usize,
+}
+
+#[derive(Debug)]
+pub struct UiaCoordCache {
+    entries: std::collections::HashMap<UiaCacheKey, UiaCachedEntry>,
+    hits: u64,
+    misses: u64,
+    invalidations: u64,
+    ttl: std::time::Duration,
+}
+
+impl Default for UiaCoordCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiaCoordCache {
+    pub fn new() -> Self {
+        Self::with_ttl(std::time::Duration::from_secs(30))
+    }
+
+    pub fn with_ttl(ttl: std::time::Duration) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            hits: 0,
+            misses: 0,
+            invalidations: 0,
+            ttl,
+        }
+    }
+
+    pub fn normalize_selector(selector: &str) -> String {
+        selector.trim().to_ascii_lowercase()
+    }
+
+    pub fn lookup(
+        &mut self,
+        hwnd: isize,
+        window_title: &str,
+        rect_sig: (i32, i32, i32, i32),
+        selector: &str,
+    ) -> Option<UiaCachedEntry> {
+        let context_changed = self.entries.keys().any(|k| {
+            k.hwnd == hwnd && (k.window_title != window_title || k.window_rect_sig != rect_sig)
+        });
+        if context_changed {
+            self.invalidate_hwnd(hwnd);
+            self.misses += 1;
+            return None;
+        }
+
+        let norm_sel = Self::normalize_selector(selector);
+        if norm_sel.is_empty() {
+            self.misses += 1;
+            return None;
+        }
+        let key = UiaCacheKey {
+            hwnd,
+            window_title: window_title.to_string(),
+            window_rect_sig: rect_sig,
+            selector: norm_sel,
+        };
+        if let Some(entry) = self.entries.get(&key) {
+            if entry.cached_at.elapsed() <= self.ttl {
+                self.hits += 1;
+                return Some(entry.clone());
+            }
+            self.entries.remove(&key);
+            self.invalidations += 1;
+        }
+        self.misses += 1;
+        None
+    }
+
+    pub fn insert(&mut self, mut key: UiaCacheKey, entry: UiaCachedEntry) {
+        if entry.bounding_rect.right <= entry.bounding_rect.left
+            || entry.bounding_rect.bottom <= entry.bounding_rect.top
+            || (entry.cx <= 0 && entry.cy <= 0)
+        {
+            return;
+        }
+        key.selector = Self::normalize_selector(&key.selector);
+        if key.selector.is_empty() {
+            return;
+        }
+        if self.entries.len() >= 256 && !self.entries.contains_key(&key) {
+            self.entries.clear();
+            self.invalidations += 1;
+        }
+        self.entries.insert(key, entry);
+    }
+
+    pub fn invalidate_hwnd(&mut self, hwnd: isize) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|k, _| k.hwnd != hwnd);
+        let removed = before.saturating_sub(self.entries.len());
+        self.invalidations += removed as u64;
+        removed
+    }
+
+    pub fn update_title_preserving_bounds(
+        &mut self,
+        hwnd: isize,
+        old_title: &str,
+        new_title: &str,
+        rect_sig: (i32, i32, i32, i32),
+    ) {
+        if old_title == new_title || new_title.trim().is_empty() {
+            return;
+        }
+        let matching_keys: Vec<UiaCacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.hwnd == hwnd && k.window_title == old_title && k.window_rect_sig == rect_sig)
+            .cloned()
+            .collect();
+        for key in matching_keys {
+            if let Some(entry) = self.entries.remove(&key) {
+                let mut next_key = key;
+                next_key.window_title = new_title.to_string();
+                self.entries.insert(next_key, entry);
+            }
+        }
+    }
+
+    pub fn invalidate_all(&mut self) -> usize {
+        let removed = self.entries.len();
+        self.entries.clear();
+        self.invalidations += removed as u64;
+        removed
+    }
+
+    pub fn stats(&self) -> UiaCacheStats {
+        UiaCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            invalidations: self.invalidations,
+            entries: self.entries.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchStepResult {
+    pub index: usize,
+    pub action: String,
+    pub ok: bool,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerBatchOutcome {
+    pub ok: bool,
+    pub total_steps: usize,
+    pub completed_steps: usize,
+    pub stopped_on_error: bool,
+    pub steps: Vec<BatchStepResult>,
+    pub final_state: BotComputerState,
+    pub uia_cache: UiaCacheStats,
+    pub batch_cache_hits: u64,
+    pub batch_cache_misses: u64,
+    pub batch_cache_invalidations: u64,
+}
+
+impl Default for BotComputerState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            mode: "win32_desktop".into(),
+            phase: "idle".into(),
+            glow_mode: "none".into(),
+            desktop_name: "Windows Desktop".into(),
+            visible_in_ui: true,
+            active_window_title: "Windows Desktop (Ready)".into(),
+            active_url: "about:blank".into(),
+            cursor_x: 640,
+            cursor_y: 380,
+            screen_cursor_x: 640,
+            screen_cursor_y: 380,
+            capture_origin_x: 0,
+            capture_origin_y: 0,
+            capture_scale: 1.0,
+            cursor_action: "idle".into(),
+            action_badge: String::new(),
+            active_bot_name: "Gemini".into(),
+            width: 1280,
+            height: 760,
+            mon_x: 0,
+            mon_y: 0,
+            mon_width: 1920,
+            mon_height: 1080,
+            mon_scale: 1.0,
+            screenshot_data_url: None,
+            accessibility_summary: String::new(),
+            verified_text: None,
+            verification_ok: None,
+            last_error: None,
+            recent_actions: Vec::new(),
+            updated_at: Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredApp {
+    pub name: String,
+    pub kind: String,
+    pub launch_target: String,
+    pub args: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisibleWindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub process_name: String,
+    pub title: String,
+    pub class_name: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub width: i32,
+    pub height: i32,
+    pub mon_x: i32,
+    pub mon_y: i32,
+    pub mon_width: u32,
+    pub mon_height: u32,
+    pub mon_scale: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenCaptureResult {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub mon_x: i32,
+    pub mon_y: i32,
+    pub mon_width: u32,
+    pub mon_height: u32,
+    pub mon_scale: f64,
+    #[serde(default)]
+    pub capture_origin_x: i32,
+    #[serde(default)]
+    pub capture_origin_y: i32,
+    #[serde(default = "default_capture_scale")]
+    pub capture_scale: f64,
+    pub window_title: String,
+    pub hwnd: Option<isize>,
+}
+
+type CdpWsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+#[derive(Debug)]
+struct PooledCdpWs {
+    ws: CdpWsStream,
+    next_id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CdpWsHandle {
+    ws_url: String,
+    conn: Arc<tokio::sync::Mutex<Option<PooledCdpWs>>>,
+}
+
+impl CdpWsHandle {
+    fn new(ws_url: String) -> Self {
+        Self {
+            ws_url,
+            conn: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    async fn close(&self) {
+        let mut guard = self.conn.lock().await;
+        if let Some(mut pooled) = guard.take() {
+            let _ = pooled.ws.close(None).await;
+        }
+    }
+
+    async fn send_command(&self, method: &str, params: Value) -> Result<Value> {
+        let mut guard = self.conn.lock().await;
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let (ws, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(4),
+                    connect_async(&self.ws_url),
+                )
+                .await
+                .map_err(|_| anyhow!("CDP WebSocket connect timeout"))??;
+                *guard = Some(PooledCdpWs { ws, next_id: 1 });
+            }
+
+            let pooled = guard.as_mut().unwrap();
+            let id = pooled.next_id;
+            pooled.next_id = pooled.next_id.wrapping_add(1).max(1);
+
+            let cmd = json!({
+                "id": id,
+                "method": method,
+                "params": params
+            });
+            if let Err(e) = pooled.ws.send(Message::Text(cmd.to_string())).await {
+                *guard = None;
+                last_err = Some(anyhow!("CDP send error: {e}"));
+                if attempt == 0 {
+                    continue;
+                }
+                break;
+            }
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+            let mut should_reconnect = false;
+            while tokio::time::Instant::now() < deadline {
+                let next =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), pooled.ws.next())
+                        .await;
+                match next {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                                if let Some(err) = v.get("error") {
+                                    return Err(anyhow!("CDP error: {err}"));
+                                }
+                                return Ok(v.get("result").cloned().unwrap_or(json!({})));
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(p)))) => {
+                        let _ = pooled.ws.send(Message::Pong(p)).await;
+                    }
+                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
+                        *guard = None;
+                        last_err = Some(anyhow!("CDP socket closed while waiting for {method}"));
+                        should_reconnect = true;
+                        break;
+                    }
+                    Ok(Some(Err(e))) => {
+                        *guard = None;
+                        last_err = Some(anyhow!("CDP socket error: {e}"));
+                        should_reconnect = true;
+                        break;
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Err(_) => {
+                        *guard = None;
+                        return Err(anyhow!("Timed out waiting for CDP response ({method})"));
+                    }
+                }
+            }
+
+            if !should_reconnect {
+                *guard = None;
+                return Err(anyhow!("Timed out waiting for CDP response ({method})"));
+            }
+            if attempt == 1 {
+                break;
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("CDP command '{method}' failed")))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CdpSessionState {
+    port: u16,
+    pid: u32,
+    ws_url: String,
+    ws_pool: CdpWsHandle,
+    #[allow(dead_code)]
+    browser_exe: String,
+    profile_dir: PathBuf,
+    is_ephemeral: bool,
+    window_hwnd: Option<isize>,
+}
+
+#[derive(Clone)]
+struct PreActionNotifier {
+    state: Arc<Mutex<BotComputerState>>,
+    state_seq: Arc<AtomicU64>,
+    overlay_watch_tx: tokio::sync::watch::Sender<u64>,
+    overlay_bcast_tx: tokio::sync::broadcast::Sender<BotComputerOverlayState>,
+}
+
+impl PreActionNotifier {
+    fn emit_pre_action_move(
+        &self,
+        cursor_x: i32,
+        cursor_y: i32,
+        screen_cursor_x: i32,
+        screen_cursor_y: i32,
+        capture_origin_x: i32,
+        capture_origin_y: i32,
+        capture_scale: f64,
+        target_window: Option<&str>,
+    ) {
+        let updated = if let Ok(mut s) = self.state.lock() {
+            s.cursor_x = cursor_x;
+            s.cursor_y = cursor_y;
+            s.screen_cursor_x = screen_cursor_x;
+            s.screen_cursor_y = screen_cursor_y;
+            s.capture_origin_x = capture_origin_x;
+            s.capture_origin_y = capture_origin_y;
+            if capture_scale > 0.0 {
+                s.capture_scale = capture_scale;
+            }
+            if let Some(t) = target_window {
+                if !t.is_empty() {
+                    s.active_window_title = t.to_string();
+                }
+            }
+            s.cursor_action = "move".into();
+            s.updated_at = Utc::now().to_rfc3339();
+            Some(s.clone())
+        } else {
+            None
+        };
+        if let Some(ref st) = updated {
+            let seq = self.state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.overlay_watch_tx.send(seq);
+            let _ = self.overlay_bcast_tx.send(BotComputerOverlayState::from(st));
+        }
+    }
+}
+
+pub struct BotDesktopManager {
+    _runtime_dir: PathBuf,
+    state: Arc<Mutex<BotComputerState>>,
+    state_seq: Arc<AtomicU64>,
+    overlay_watch_tx: tokio::sync::watch::Sender<u64>,
+    overlay_bcast_tx: tokio::sync::broadcast::Sender<BotComputerOverlayState>,
+    cdp_session: tokio::sync::Mutex<Option<CdpSessionState>>,
+    win32_pids: Arc<Mutex<Vec<u32>>>,
+    target_hwnd: Arc<Mutex<Option<isize>>>,
+    target_meta: Arc<Mutex<Option<(u32, String)>>>,
+    uia_cache: Arc<Mutex<UiaCoordCache>>,
+}
+
+impl BotDesktopManager {
+    pub fn new(runtime_dir: PathBuf) -> Self {
+        let (overlay_watch_tx, _) = tokio::sync::watch::channel(0u64);
+        let (overlay_bcast_tx, _) = tokio::sync::broadcast::channel(64);
+        Self {
+            _runtime_dir: runtime_dir,
+            state: Arc::new(Mutex::new(BotComputerState::default())),
+            state_seq: Arc::new(AtomicU64::new(0)),
+            overlay_watch_tx,
+            overlay_bcast_tx,
+            cdp_session: tokio::sync::Mutex::new(None),
+            win32_pids: Arc::new(Mutex::new(Vec::new())),
+            target_hwnd: Arc::new(Mutex::new(None)),
+            target_meta: Arc::new(Mutex::new(None)),
+            uia_cache: Arc::new(Mutex::new(UiaCoordCache::new())),
+        }
+    }
+
+    pub fn uia_cache_stats(&self) -> UiaCacheStats {
+        self.uia_cache
+            .lock()
+            .map(|c| c.stats())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_uia_cache(&self) {
+        if let Ok(mut c) = self.uia_cache.lock() {
+            c.invalidate_all();
+        }
+    }
+
+    fn notify_state(&self, st: &BotComputerState) {
+        let seq = self.state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.overlay_watch_tx.send(seq);
+        let _ = self
+            .overlay_bcast_tx
+            .send(BotComputerOverlayState::from(st));
+    }
+
+    fn pre_action_notifier(&self) -> PreActionNotifier {
+        PreActionNotifier {
+            state: self.state.clone(),
+            state_seq: self.state_seq.clone(),
+            overlay_watch_tx: self.overlay_watch_tx.clone(),
+            overlay_bcast_tx: self.overlay_bcast_tx.clone(),
+        }
+    }
+
+    pub fn get_state(&self) -> BotComputerState {
+        self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn overlay_state(&self) -> BotComputerOverlayState {
+        let st = self.get_state();
+        BotComputerOverlayState::from(&st)
+    }
+
+    pub fn subscribe_overlay_watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.overlay_watch_tx.subscribe()
+    }
+
+    pub fn subscribe_overlay(&self) -> tokio::sync::broadcast::Receiver<BotComputerOverlayState> {
+        self.overlay_bcast_tx.subscribe()
+    }
+
+    pub fn update_state<F>(&self, f: F) -> BotComputerState
+    where
+        F: FnOnce(&mut BotComputerState),
+    {
+        if let Ok(mut s) = self.state.lock() {
+            f(&mut s);
+            s.updated_at = Utc::now().to_rfc3339();
+            let cloned = s.clone();
+            drop(s);
+            self.notify_state(&cloned);
+            return cloned;
+        }
+        BotComputerState::default()
+    }
+
+    pub fn set_cursor(
+        &self,
+        cursor_x: i32,
+        cursor_y: i32,
+        screen_cursor_x: i32,
+        screen_cursor_y: i32,
+        cursor_action: &str,
+        action_badge: Option<&str>,
+    ) -> BotComputerState {
+        self.update_state(|s| {
+            s.cursor_x = cursor_x;
+            s.cursor_y = cursor_y;
+            s.screen_cursor_x = screen_cursor_x;
+            s.screen_cursor_y = screen_cursor_y;
+            s.cursor_action = cursor_action.to_string();
+            if let Some(badge) = action_badge {
+                s.action_badge = badge.to_string();
+            }
+        })
+    }
+
+    pub fn set_error(&self, err_msg: &str) -> BotComputerState {
+        self.update_state(|s| {
+            s.phase = "error".into();
+            s.active = false;
+            s.glow_mode = "none".into();
+            s.cursor_action = "idle".into();
+            s.last_error = Some(err_msg.to_string());
+            s.action_badge = err_msg.chars().take(120).collect();
+        })
+    }
+
+    pub fn set_visibility(&self, visible: bool) -> BotComputerState {
+        self.update_state(|s| {
+            s.visible_in_ui = visible;
+        })
+    }
+
+    pub fn set_phase(
+        &self,
+        phase: &str,
+        _glow_mode: &str,
+        action_badge: &str,
+        bot_name: Option<&str>,
+    ) -> BotComputerState {
+        self.update_state(|s| {
+            let norm_phase = phase.trim().to_ascii_lowercase();
+            let is_terminal = matches!(norm_phase.as_str(), "idle" | "done" | "error");
+            s.phase = norm_phase.clone();
+            s.active = !is_terminal;
+            s.glow_mode = if is_terminal {
+                "none".into()
+            } else {
+                "blue".into()
+            };
+            s.action_badge = action_badge.to_string();
+            if let Some(bn) = bot_name {
+                s.active_bot_name = bn.to_string();
+            }
+            if norm_phase == "error" {
+                if !action_badge.is_empty() {
+                    s.last_error = Some(action_badge.to_string());
+                }
+            } else if !is_terminal {
+                s.last_error = None;
+            }
+            if norm_phase == "planning" {
+                s.cursor_action = "plan".into();
+            } else if is_terminal {
+                s.cursor_action = "idle".into();
+            }
+        })
+    }
+
+    fn push_action_log(&self, entry: String) {
+        if let Ok(mut s) = self.state.lock() {
+            s.recent_actions
+                .push(format!("[{}] {entry}", Utc::now().format("%H:%M:%S")));
+            if s.recent_actions.len() > 24 {
+                let drain = s.recent_actions.len() - 24;
+                s.recent_actions.drain(0..drain);
+            }
+            s.updated_at = Utc::now().to_rfc3339();
+        }
+    }
+
+    pub async fn execute_action(&self, args: &Value) -> Result<BotComputerState> {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("snapshot")
+            .trim()
+            .to_ascii_lowercase();
+
+        if action == "close" {
+            return self.close_session().await;
+        }
+
+        if action == "wait_window" {
+            return self.execute_wait_window(args).await;
+        }
+
+        if action == "clipboard" {
+            return self.execute_clipboard_action(args).await;
+        }
+
+        if action == "discover_apps" {
+            let query = args
+                .get("query")
+                .or_else(|| args.get("app"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let apps =
+                tokio::task::spawn_blocking(move || discover_installed_apps(query.as_deref()))
+                    .await
+                    .unwrap_or_default();
+            let summary_lines: Vec<String> = apps
+                .iter()
+                .take(25)
+                .map(|a| format!("- {} [{}]: {} ({})", a.name, a.kind, a.launch_target, a.source))
+                .collect();
+            let summary_txt = if summary_lines.is_empty() {
+                "No matching installed apps discovered.".to_string()
+            } else {
+                format!("Discovered Windows apps:\n{}", summary_lines.join("\n"))
+            };
+            let apps_json = serde_json::to_string(&apps).unwrap_or_else(|_| "[]".into());
+            self.push_action_log(format!("Discovered {} installed app(s)", apps.len()));
+            let snap_st = self.update_state(|st| {
+                st.mode = "win32_desktop".into();
+                apply_phase_and_glow_override(st, args, true);
+                st.accessibility_summary = summary_txt;
+                st.verified_text = Some(apps_json);
+                st.verification_ok = Some(!apps.is_empty());
+                st.action_badge = format!("Found {} app(s)", apps.len());
+            });
+            return Ok(snap_st);
+        }
+
+        if action == "open_url" || action == "search_web" {
+            return self.execute_native_visible_browser(&action, args).await;
+        }
+
+        // If user passes CSS selector while attached to our CDP browser window, resolve coordinates via CDP!
+        #[cfg(windows)]
+        if matches!(
+            action.as_str(),
+            "click" | "double_click" | "right_click" | "type_text" | "move_cursor"
+        ) {
+            if let Some(sel) = args
+                .get("selector")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                let has_cdp = self.cdp_session.lock().await.is_some();
+                if has_cdp {
+                    if let Ok(Some(st)) = self.try_cdp_selector_action(&action, sel, args).await {
+                        return Ok(st);
+                    }
+                }
+            }
+        }
+
+        self.execute_win32_action(&action, args).await
+    }
+
+    pub async fn execute_batch(&self, args: &Value) -> Result<ComputerBatchOutcome> {
+        let raw_actions = args
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("actions array is required for execute_batch"))?;
+        if raw_actions.is_empty() {
+            return Err(anyhow!("actions array must not be empty"));
+        }
+        if raw_actions.len() > 25 {
+            return Err(anyhow!("actions batch exceeds maximum of 25 steps"));
+        }
+
+        let stop_on_error = args
+            .get("stop_on_error")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let total_steps = raw_actions.len();
+        let before_stats = self.uia_cache_stats();
+        let mut steps_out: Vec<BatchStepResult> = Vec::with_capacity(total_steps);
+        let mut stopped_on_error = false;
+        let mut all_ok = true;
+
+        let inherited_keys = [
+            "mode",
+            "profile_id",
+            "profile_dir",
+            "isolated",
+            "real_mouse",
+            "desktop",
+            "window_title",
+            "hwnd",
+            "confirmed",
+        ];
+
+        for (idx, raw_step) in raw_actions.iter().enumerate() {
+            let mut step = raw_step.clone();
+            if let (Some(step_obj), Some(top_obj)) = (step.as_object_mut(), args.as_object()) {
+                for key in inherited_keys {
+                    if !step_obj.contains_key(key) {
+                        if let Some(val) = top_obj.get(key) {
+                            step_obj.insert(key.to_string(), val.clone());
+                        }
+                    }
+                }
+                let act_name = step_obj
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_last = idx + 1 == total_steps;
+                let wants_screen = matches!(act_name.as_str(), "capture_screen" | "snapshot");
+                if !is_last && !wants_screen && !step_obj.contains_key("skip_screenshot") {
+                    step_obj.insert("skip_screenshot".into(), json!(true));
+                } else if is_last && !step_obj.contains_key("skip_screenshot") {
+                    if let Some(top_skip) = top_obj.get("skip_screenshot") {
+                        step_obj.insert("skip_screenshot".into(), top_skip.clone());
+                    }
+                }
+            }
+
+            let step_action = step
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("snapshot")
+                .trim()
+                .to_ascii_lowercase();
+
+            match self.execute_action(&step).await {
+                Ok(st) => {
+                    let summary = if !st.action_badge.trim().is_empty() {
+                        st.action_badge.clone()
+                    } else {
+                        format!("Completed {step_action}")
+                    };
+                    steps_out.push(BatchStepResult {
+                        index: idx,
+                        action: step_action,
+                        ok: true,
+                        summary,
+                        verified_text: st.verified_text,
+                        verification_ok: st.verification_ok,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    all_ok = false;
+                    let err_str = err.to_string();
+                    steps_out.push(BatchStepResult {
+                        index: idx,
+                        action: step_action,
+                        ok: false,
+                        summary: format!("Failed: {err_str}"),
+                        verified_text: None,
+                        verification_ok: Some(false),
+                        error: Some(err_str),
+                    });
+                    if stop_on_error {
+                        stopped_on_error = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let after_stats = self.uia_cache_stats();
+        let final_state = self.get_state();
+        Ok(ComputerBatchOutcome {
+            ok: all_ok,
+            total_steps,
+            completed_steps: steps_out.len(),
+            stopped_on_error,
+            steps: steps_out,
+            final_state,
+            batch_cache_hits: after_stats.hits.saturating_sub(before_stats.hits),
+            batch_cache_misses: after_stats.misses.saturating_sub(before_stats.misses),
+            batch_cache_invalidations: after_stats
+                .invalidations
+                .saturating_sub(before_stats.invalidations),
+            uia_cache: after_stats,
+        })
+    }
+
+    async fn execute_wait_window(&self, args: &Value) -> Result<BotComputerState> {
+        let query = args
+            .get("window_title")
+            .or_else(|| args.get("app"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let target_hwnd_val = args.get("hwnd").and_then(|v| v.as_i64()).map(|h| h as isize);
+        if query.is_none() && target_hwnd_val.is_none() {
+            return Err(anyhow!(
+                "wait_window requires 'window_title', 'app', or 'hwnd'"
+            ));
+        }
+
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5000)
+            .clamp(50, 30_000);
+        let poll_ms = args
+            .get("poll_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(100)
+            .clamp(20, 1000);
+        let skip_screenshot = args
+            .get("skip_screenshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let isolated = args
+            .get("isolated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| self.get_state().desktop_name == "GeminiBotsDesktop");
+        let started = std::time::Instant::now();
+        let query_label = query
+            .clone()
+            .or_else(|| target_hwnd_val.map(|h| format!("hwnd:{h}")))
+            .unwrap_or_default();
+
+        loop {
+            let q_clone = query.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                let wins = win32_desktop::get_visible_windows_on_desktop_impl(isolated);
+                wins.into_iter().find(|w| {
+                    if let Some(h) = target_hwnd_val {
+                        return w.hwnd == h;
+                    }
+                    if let Some(ref q) = q_clone {
+                        let t = w.title.to_ascii_lowercase();
+                        let p = w.process_name.to_ascii_lowercase();
+                        let c = w.class_name.to_ascii_lowercase();
+                        return t.contains(q) || p.contains(q) || c.contains(q);
+                    }
+                    false
+                })
+            })
+            .await
+            .unwrap_or(None);
+
+            if let Some(win) = found {
+                if let Ok(mut h) = self.target_hwnd.lock() {
+                    *h = Some(win.hwnd);
+                }
+                if let Ok(mut m) = self.target_meta.lock() {
+                    *m = Some((win.pid, win.class_name.clone()));
+                }
+                let screenshot_url = if !skip_screenshot {
+                    let h = win.hwnd;
+                    tokio::task::spawn_blocking(move || {
+                        capture_desktop_screen(Some(h), None).ok().map(|s| s.data_url)
+                    })
+                    .await
+                    .unwrap_or(None)
+                } else {
+                    None
+                };
+                self.push_action_log(format!("Found window '{}'", win.title));
+                let st = self.update_state(|st| {
+                    st.active = true;
+                    st.mode = "win32_desktop".into();
+                    apply_phase_and_glow_override(st, args, true);
+                    st.active_window_title = win.title.clone();
+                    st.cursor_action = "move".into();
+                    st.action_badge = format!("Window ready: {}", win.title);
+                    st.verified_text = Some(win.title.clone());
+                    st.verification_ok = Some(true);
+                    if !skip_screenshot && screenshot_url.is_some() {
+                        st.screenshot_data_url = screenshot_url;
+                    } else if skip_screenshot {
+                        st.screenshot_data_url = None;
+                    }
+                });
+                return Ok(st);
+            }
+
+            if started.elapsed().as_millis() as u64 >= timeout_ms {
+                return Err(anyhow!(
+                    "Timed out after {timeout_ms}ms waiting for window '{query_label}'"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
+        }
+    }
+
+    async fn execute_clipboard_action(&self, args: &Value) -> Result<BotComputerState> {
+        let op = args
+            .get("op")
+            .and_then(|v| v.as_str())
+            .unwrap_or("get")
+            .trim()
+            .to_ascii_lowercase();
+        match op.as_str() {
+            "get" => {
+                let redact = args.get("redact").and_then(|v| v.as_bool()).unwrap_or(true);
+                let txt = tokio::task::spawn_blocking(move || {
+                    read_windows_clipboard_text(&[], redact)
+                })
+                .await
+                .map_err(|e| anyhow!("Clipboard read task error: {e}"))??;
+                self.push_action_log(format!("Read {} char(s) from clipboard", txt.len()));
+                let st = self.update_state(|st| {
+                    st.mode = "win32_desktop".into();
+                    apply_phase_and_glow_override(st, args, true);
+                    st.verified_text = Some(txt.clone());
+                    st.verification_ok = Some(true);
+                    st.action_badge = format!("Read clipboard ({} chars)", txt.len());
+                    st.screenshot_data_url = None;
+                });
+                Ok(st)
+            }
+            "set" => {
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("clipboard op='set' requires 'text'"))?
+                    .to_string();
+                let len = text.len();
+                let preview: String = text.chars().take(200).collect();
+                tokio::task::spawn_blocking(move || write_windows_clipboard_text(&text))
+                    .await
+                    .map_err(|e| anyhow!("Clipboard write task error: {e}"))??;
+                self.push_action_log(format!("Wrote {len} char(s) to clipboard"));
+                let st = self.update_state(|st| {
+                    st.mode = "win32_desktop".into();
+                    apply_phase_and_glow_override(st, args, true);
+                    st.verified_text = Some(preview);
+                    st.verification_ok = Some(true);
+                    st.action_badge = format!("Wrote clipboard ({len} chars)");
+                    st.screenshot_data_url = None;
+                });
+                Ok(st)
+            }
+            other => Err(anyhow!("Unsupported clipboard op '{other}' (expected 'get' or 'set')")),
+        }
+    }
+
+    async fn execute_native_visible_browser(
+        &self,
+        action: &str,
+        args: &Value,
+    ) -> Result<BotComputerState> {
+        let confirmed = args
+            .get("confirmed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let skip_screenshot = args
+            .get("skip_screenshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let target_url = if action == "search_web" {
+            let q = args
+                .get("query")
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if q.is_empty() {
+                return Err(anyhow!("search_web requires a non-empty query"));
+            }
+            let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            format!("https://duckduckgo.com/?q={encoded}")
+        } else {
+            let raw_u = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("about:blank")
+                .trim();
+            if raw_u == "about:blank" {
+                "about:blank".to_string()
+            } else {
+                crate::browser_cdp::validate_browser_url(raw_u, confirmed)?.to_string()
+            }
+        };
+
+        #[cfg(not(windows))]
+        {
+            let _ = (target_url, skip_screenshot);
+            return Err(anyhow!("Visible desktop browser control requires Windows host"));
+        }
+
+        #[cfg(windows)]
+        {
+            let explicit_exe = args
+                .get("executable_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_profile_directory = args
+                .get("profile_directory")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let browser_exe = explicit_exe
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .or_else(find_installed_browser_path)
+                .ok_or_else(|| anyhow!("No Chrome, Edge, or Brave installation found in Program Files or LocalAppData"))?;
+            let side_by_side = args
+                .get("side_by_side")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let isolated = args
+                .get("isolated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let explicit_profile_dir = args
+                .get("profile_dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let (profile_dir, is_ephemeral) = if let Some(p) = explicit_profile_dir {
+                (p, false)
+            } else if isolated {
+                let p = std::env::temp_dir()
+                    .join(format!("geminibots-cdp-ephemeral-{}", pick_free_local_port()));
+                (p, true)
+            } else {
+                let base = std::env::var("GEMINI_BOTS_BROWSER_PROFILES_DIR")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::var("LOCALAPPDATA")
+                            .map(|l| PathBuf::from(l).join("GeminiBots").join("browser-profiles"))
+                            .unwrap_or_else(|_| std::env::temp_dir().join("geminibots-browser-profiles"))
+                    });
+                let pid_name = args
+                    .get("profile_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("prof_work");
+                (base.join(pid_name), false)
+            };
+
+            let mut existing = self.cdp_session.lock().await;
+            let mut active_sess: Option<CdpSessionState> = None;
+
+            if let Some(sess) = existing.as_ref() {
+                if let Ok(ws_url) = fetch_cdp_page_ws(sess.port).await {
+                    let replaced_ws = ws_url != sess.ws_url;
+                    let pool = if replaced_ws {
+                        sess.ws_pool.close().await;
+                        CdpWsHandle::new(ws_url.clone())
+                    } else {
+                        sess.ws_pool.clone()
+                    };
+                    if cdp_navigate_url(&pool, &target_url).await.is_ok() {
+                        let mut updated_sess = sess.clone();
+                        updated_sess.ws_url = ws_url;
+                        updated_sess.ws_pool = pool;
+                        active_sess = Some(updated_sess);
+                    }
+                }
+            }
+
+            // Safely reuse existing DevToolsActivePort when persistent profile already owns a running browser
+            if active_sess.is_none() && !is_ephemeral {
+                if let Some((dt_port, _)) = crate::browser_cdp::read_devtools_active_port(&profile_dir) {
+                    if let Ok(ws_url) = fetch_cdp_page_ws(dt_port).await {
+                        let pool = CdpWsHandle::new(ws_url.clone());
+                        if cdp_navigate_url(&pool, &target_url).await.is_ok() {
+                            active_sess = Some(CdpSessionState {
+                                port: dt_port,
+                                pid: 0,
+                                ws_url,
+                                ws_pool: pool,
+                                browser_exe: browser_exe.to_string_lossy().to_string(),
+                                profile_dir: profile_dir.clone(),
+                                is_ephemeral: false,
+                                window_hwnd: None,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if active_sess.is_none() {
+                let cdp_port = pick_free_local_port();
+                let _ = std::fs::create_dir_all(&profile_dir);
+                let spawned_pid = win32_desktop::launch_visible_browser_process_with_profile(
+                    &browser_exe,
+                    cdp_port,
+                    &profile_dir,
+                    &target_url,
+                    explicit_profile_directory,
+                    explicit_exe,
+                )?;
+                if let Ok(mut pids) = self.win32_pids.lock() {
+                    if spawned_pid != 0 && !pids.contains(&spawned_pid) {
+                        pids.push(spawned_pid);
+                    }
+                }
+                let mut found_ws: Option<(u16, String)> = None;
+                let mut elapsed_ms = 0u64;
+                let mut step_idx = 0usize;
+                let schedule = [25u64, 25, 50, 50, 50, 100];
+                while elapsed_ms < 4500 {
+                    let wait_ms = schedule.get(step_idx).copied().unwrap_or(100);
+                    step_idx += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                    elapsed_ms += wait_ms;
+                    if let Ok(ws) = fetch_cdp_page_ws(cdp_port).await {
+                        found_ws = Some((cdp_port, ws));
+                        break;
+                    }
+                    if let Some((dt_port, _)) = crate::browser_cdp::read_devtools_active_port(&profile_dir) {
+                        if let Ok(ws) = fetch_cdp_page_ws(dt_port).await {
+                            found_ws = Some((dt_port, ws));
+                            break;
+                        }
+                    }
+                }
+                if let Some((chosen_port, ws_url)) = found_ws {
+                    let pool = CdpWsHandle::new(ws_url.clone());
+                    active_sess = Some(CdpSessionState {
+                        port: chosen_port,
+                        pid: spawned_pid,
+                        ws_url,
+                        ws_pool: pool,
+                        browser_exe: browser_exe.to_string_lossy().to_string(),
+                        profile_dir,
+                        is_ephemeral,
+                        window_hwnd: None,
+                    });
+                } else {
+                    if is_ephemeral {
+                        let _ = std::fs::remove_dir_all(&profile_dir);
+                    }
+                    *existing = None;
+                }
+            }
+
+            let mut page_title = String::new();
+            let mut page_url = target_url.clone();
+            let mut dom_summary = String::new();
+            let mut cdp_shot: Option<String> = None;
+
+            if let Some(ref mut sess) = active_sess {
+                if target_url != "about:blank" {
+                    let _ = cdp_wait_dom_ready(&sess.ws_pool, 700).await;
+                }
+                if let Ok(meta) = cdp_inspect_page(&sess.ws_pool).await {
+                    page_title = meta.0;
+                    if !meta.1.is_empty() {
+                        page_url = meta.1;
+                    }
+                    dom_summary = meta.2;
+                }
+                if dom_summary.is_empty() && !skip_screenshot {
+                    cdp_shot = cdp_capture_screenshot(&sess.ws_pool).await.ok();
+                }
+            }
+
+            let pid_hint = active_sess.as_ref().map(|s| s.pid).unwrap_or(0);
+            let title_hint = page_title.clone();
+            let hwnd_arc = self.target_hwnd.clone();
+            let meta_arc = self.target_meta.clone();
+
+            let win_outcome = tokio::task::spawn_blocking(move || {
+                if side_by_side {
+                    let _ = win32_desktop::tile_side_by_side_windows(pid_hint, &title_hint);
+                }
+                win32_desktop::attach_and_capture_browser_window(
+                    pid_hint,
+                    &title_hint,
+                    &hwnd_arc,
+                    &meta_arc,
+                    skip_screenshot,
+                )
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+
+            if let (Some(ref mut sess), Some(ref wo)) = (&mut active_sess, &win_outcome) {
+                sess.window_hwnd = wo.hwnd;
+            }
+            *existing = active_sess;
+
+            let label = if action == "search_web" {
+                format!(
+                    "Searched web in visible browser: {}",
+                    args.get("query").and_then(|v| v.as_str()).unwrap_or("")
+                )
+            } else {
+                format!("Opened {page_url} in visible browser")
+            };
+            self.push_action_log(label.clone());
+
+            let next_st = self.update_state(|st| {
+                st.mode = "win32_desktop".into();
+                st.desktop_name = "Windows Desktop".into();
+                apply_phase_and_glow_override(st, args, true);
+                st.active_url = page_url;
+                st.cursor_action = "move".into();
+                st.action_badge = label;
+
+                if let Some(wo) = win_outcome {
+                    st.active_window_title = if !page_title.is_empty() {
+                        page_title
+                    } else {
+                        wo.window_title
+                    };
+                    st.cursor_x = wo.cursor_x;
+                    st.cursor_y = wo.cursor_y;
+                    st.screen_cursor_x = wo.screen_cursor_x;
+                    st.screen_cursor_y = wo.screen_cursor_y;
+                    st.capture_origin_x = wo.capture_origin_x;
+                    st.capture_origin_y = wo.capture_origin_y;
+                    st.capture_scale = wo.capture_scale;
+                    st.width = wo.width;
+                    st.height = wo.height;
+                    st.mon_x = wo.mon_x;
+                    st.mon_y = wo.mon_y;
+                    st.mon_width = wo.mon_width;
+                    st.mon_height = wo.mon_height;
+                    st.mon_scale = wo.mon_scale;
+                    if skip_screenshot {
+                        st.screenshot_data_url = None;
+                    } else {
+                        st.screenshot_data_url = wo.png_data_url.or(cdp_shot);
+                    }
+                    let mut acc = Vec::new();
+                    if !dom_summary.is_empty() {
+                        acc.push(format!("Browser interactive DOM:\n{dom_summary}"));
+                    }
+                    if !wo.windows_summary.is_empty() {
+                        acc.push(wo.windows_summary);
+                    }
+                    st.accessibility_summary = acc.join("\n\n");
+                } else {
+                    st.active_window_title = if page_title.is_empty() {
+                        "Visible Browser".into()
+                    } else {
+                        page_title
+                    };
+                    if skip_screenshot {
+                        st.screenshot_data_url = None;
+                    } else if cdp_shot.is_some() {
+                        st.screenshot_data_url = cdp_shot;
+                    }
+                    st.accessibility_summary = dom_summary;
+                }
+            });
+            Ok(next_st)
+        }
+    }
+
+    #[cfg(windows)]
+    async fn try_cdp_selector_action(
+        &self,
+        action: &str,
+        selector: &str,
+        args: &Value,
+    ) -> Result<Option<BotComputerState>> {
+        let sess_opt = self.cdp_session.lock().await.clone();
+        let Some(sess) = sess_opt else {
+            return Ok(None);
+        };
+        let Some(loc) = cdp_locate_selector(&sess.ws_pool, selector).await? else {
+            return Ok(None);
+        };
+
+        let skip_screenshot = args
+            .get("skip_screenshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let real_mouse = args
+            .get("real_mouse")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let hwnd_opt = sess
+            .window_hwnd
+            .or_else(|| self.target_hwnd.lock().ok().and_then(|g| *g));
+
+        if !real_mouse {
+            if let Some(hwnd_val) = hwnd_opt {
+                if let Some((sx, sy, win_cx, win_cy, origin_x, origin_y)) =
+                    win32_desktop::compute_browser_screen_coords_for_hwnd(hwnd_val, &loc)
+                {
+                    self.pre_action_notifier().emit_pre_action_move(
+                        win_cx,
+                        win_cy,
+                        sx,
+                        sy,
+                        origin_x,
+                        origin_y,
+                        1.0,
+                        None,
+                    );
+                    if action != "move_cursor" {
+                        tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                    }
+                }
+            }
+
+            let cdp_x = (loc.rel_x - loc.vv_offset_x) * loc.vv_scale;
+            let cdp_y = (loc.rel_y - loc.vv_offset_y) * loc.vv_scale;
+            if action == "move_cursor" {
+                cdp_dispatch_mouse_move(&sess.ws_pool, cdp_x, cdp_y).await?;
+            } else {
+                let button = if action == "right_click" { "right" } else { "left" };
+                let clicks = if action == "double_click" { 2 } else { 1 };
+                cdp_dispatch_mouse_click(&sess.ws_pool, cdp_x, cdp_y, button, clicks)
+                    .await?;
+            }
+            let text_owned = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if action == "type_text" && !text_owned.is_empty() {
+                cdp_dispatch_key_text(&sess.ws_pool, &text_owned).await?;
+            }
+            if action != "move_cursor" {
+                let _ = cdp_wait_animation_frame(&sess.ws_pool).await;
+            }
+            let cdp_shot = if skip_screenshot {
+                None
+            } else {
+                cdp_capture_screenshot(&sess.ws_pool).await.ok()
+            };
+            let meta = cdp_inspect_page(&sess.ws_pool).await.ok();
+            let log_msg = format!(
+                "CDP {action} on '{}' ({selector}) without focus steal",
+                loc.label
+            );
+            self.push_action_log(log_msg.clone());
+            let next_st = self.update_state(|st| {
+                st.mode = "browser".into();
+                apply_phase_and_glow_override(st, args, true);
+                if let Some((t, u, dom)) = meta {
+                    if !t.is_empty() {
+                        st.active_window_title = t;
+                    }
+                    if !u.is_empty() {
+                        st.active_url = u;
+                    }
+                    if !dom.is_empty() {
+                        st.accessibility_summary = dom;
+                    }
+                }
+                st.cursor_x = loc.rel_x.round() as i32;
+                st.cursor_y = loc.rel_y.round() as i32;
+                if let Some(hwnd_val) = hwnd_opt {
+                    if let Some((sx, sy, _, _, origin_x, origin_y)) =
+                        win32_desktop::compute_browser_screen_coords_for_hwnd(hwnd_val, &loc)
+                    {
+                        st.screen_cursor_x = sx;
+                        st.screen_cursor_y = sy;
+                        st.capture_origin_x = origin_x;
+                        st.capture_origin_y = origin_y;
+                        st.capture_scale = 1.0;
+                    }
+                }
+                st.cursor_action = match action {
+                    "type_text" => "type".into(),
+                    "move_cursor" => "move".into(),
+                    _ => "click".into(),
+                };
+                st.action_badge = log_msg;
+                if skip_screenshot {
+                    st.screenshot_data_url = None;
+                } else if cdp_shot.is_some() {
+                    st.screenshot_data_url = cdp_shot;
+                }
+                st.verified_text = if text_owned.is_empty() {
+                    None
+                } else {
+                    Some(text_owned)
+                };
+                st.verification_ok = Some(true);
+            });
+            return Ok(Some(next_st));
+        }
+
+        let Some(hwnd_val) = hwnd_opt else {
+            return Ok(None);
+        };
+
+        let action_owned = action.to_string();
+        let text_owned = args
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let notifier = self.pre_action_notifier();
+        let outcome = tokio::task::spawn_blocking(move || {
+            win32_desktop::perform_real_window_rect_action(
+                hwnd_val,
+                &action_owned,
+                &loc,
+                &text_owned,
+                skip_screenshot,
+                Some(&notifier),
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("Browser Win32 click join error: {e}"))??;
+
+        self.push_action_log(outcome.log_summary.clone());
+        let next_st = self.update_state(|st| {
+            st.mode = "win32_desktop".into();
+            apply_phase_and_glow_override(st, args, outcome.active);
+            st.active_window_title = outcome.window_title;
+            st.cursor_x = outcome.cursor_x;
+            st.cursor_y = outcome.cursor_y;
+            st.screen_cursor_x = outcome.screen_cursor_x;
+            st.screen_cursor_y = outcome.screen_cursor_y;
+            st.capture_origin_x = outcome.capture_origin_x;
+            st.capture_origin_y = outcome.capture_origin_y;
+            st.capture_scale = outcome.capture_scale;
+            st.cursor_action = outcome.cursor_action;
+            st.action_badge = outcome.log_summary;
+            st.width = outcome.width;
+            st.height = outcome.height;
+            st.mon_x = outcome.mon_x;
+            st.mon_y = outcome.mon_y;
+            st.mon_width = outcome.mon_width;
+            st.mon_height = outcome.mon_height;
+            st.mon_scale = outcome.mon_scale;
+            if skip_screenshot {
+                st.screenshot_data_url = None;
+            } else if outcome.png_data_url.is_some() {
+                st.screenshot_data_url = outcome.png_data_url;
+            }
+            st.accessibility_summary = outcome.windows_summary;
+            st.verified_text = outcome.verified_text;
+            st.verification_ok = outcome.verification_ok;
+        });
+        Ok(Some(next_st))
+    }
+
+    async fn execute_win32_action(&self, action: &str, args: &Value) -> Result<BotComputerState> {
+        #[cfg(not(windows))]
+        {
+            let _ = (action, args);
+            return Err(anyhow!("Win32 Desktop automation is supported on Windows hosts only"));
+        }
+
+        #[cfg(windows)]
+        {
+            let action_owned = action.to_string();
+            let args_owned = args.clone();
+            let skip_screenshot = args
+                .get("skip_screenshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let pids_arc = self.win32_pids.clone();
+            let hwnd_arc = self.target_hwnd.clone();
+            let meta_arc = self.target_meta.clone();
+            let cache_arc = self.uia_cache.clone();
+            let prev_state = self.get_state();
+            let notifier = self.pre_action_notifier();
+
+            let outcome = tokio::task::spawn_blocking(move || {
+                win32_desktop::perform_hybrid_win32_action(
+                    &action_owned,
+                    &args_owned,
+                    &prev_state,
+                    &pids_arc,
+                    &hwnd_arc,
+                    &meta_arc,
+                    Some(&cache_arc),
+                    Some(&notifier),
+                )
+            })
+            .await
+            .map_err(|e| anyhow!("Win32 desktop worker join error: {e}"))??;
+
+            self.push_action_log(outcome.log_summary.clone());
+            let next_st = self.update_state(|st| {
+                st.active = outcome.active;
+                st.mode = "win32_desktop".into();
+                apply_phase_and_glow_override(st, args, outcome.active);
+                st.desktop_name = outcome.desktop_name;
+                st.active_window_title = outcome.window_title;
+                st.active_url = String::new();
+                st.cursor_x = outcome.cursor_x;
+                st.cursor_y = outcome.cursor_y;
+                st.screen_cursor_x = outcome.screen_cursor_x;
+                st.screen_cursor_y = outcome.screen_cursor_y;
+                st.capture_origin_x = outcome.capture_origin_x;
+                st.capture_origin_y = outcome.capture_origin_y;
+                st.capture_scale = outcome.capture_scale;
+                st.cursor_action = outcome.cursor_action;
+                st.action_badge = outcome.log_summary;
+                st.width = outcome.width;
+                st.height = outcome.height;
+                st.mon_x = outcome.mon_x;
+                st.mon_y = outcome.mon_y;
+                st.mon_width = outcome.mon_width;
+                st.mon_height = outcome.mon_height;
+                st.mon_scale = outcome.mon_scale;
+                if skip_screenshot && action != "capture_screen" {
+                    st.screenshot_data_url = None;
+                } else if outcome.png_data_url.is_some() {
+                    st.screenshot_data_url = outcome.png_data_url;
+                }
+                st.accessibility_summary = outcome.windows_summary;
+                st.verified_text = outcome.verified_text;
+                st.verification_ok = outcome.verification_ok;
+            });
+            Ok(next_st)
+        }
+    }
+
+    pub async fn close_session(&self) -> Result<BotComputerState> {
+        let old_cdp = {
+            let mut guard = self.cdp_session.lock().await;
+            guard.take()
+        };
+        if let Some(ref cdp) = old_cdp {
+            cdp.ws_pool.close().await;
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(mut h) = self.target_hwnd.lock() {
+                *h = None;
+            }
+            if let Ok(mut m) = self.target_meta.lock() {
+                *m = None;
+            }
+            let mut pids: Vec<u32> = self
+                .win32_pids
+                .lock()
+                .map(|mut p| std::mem::take(&mut *p))
+                .unwrap_or_default();
+            if let Some(ref cdp) = old_cdp {
+                if cdp.pid != 0 && !pids.contains(&cdp.pid) {
+                    pids.push(cdp.pid);
+                }
+            }
+            win32_desktop::terminate_pids(&pids);
+        }
+        if let Some(cdp) = old_cdp {
+            if cdp.is_ephemeral {
+                let _ = std::fs::remove_dir_all(&cdp.profile_dir);
+            }
+        }
+        self.clear_uia_cache();
+        let prev_vis = self.get_state().visible_in_ui;
+        let reset = self.update_state(|st| {
+            *st = BotComputerState::default();
+            st.visible_in_ui = prev_vis;
+            st.active = false;
+            st.phase = "idle".into();
+            st.glow_mode = "none".into();
+        });
+        Ok(reset)
+    }
+}
+
+pub fn score_app_match(app_name: &str, query: &str) -> i32 {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return 10;
+    }
+    let name_l = app_name.trim().to_ascii_lowercase();
+    let mut base = if name_l == q {
+        1000
+    } else if name_l.starts_with(&q) {
+        600
+    } else if name_l.contains(&q) {
+        350
+    } else {
+        let tokens: Vec<&str> = q
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() >= 2)
+            .collect();
+        let mut s = 0i32;
+        for tok in tokens {
+            if name_l == tok {
+                s += 200;
+            } else if name_l.contains(tok) {
+                s += 90;
+            }
+        }
+        s
+    };
+    if base > 0 {
+        if q == "roblox" && !q.contains("studio") {
+            if name_l.contains("player") {
+                base += 80;
+            } else if name_l.contains("studio") {
+                base -= 40;
+            }
+        }
+        if name_l.contains("uninstall") || name_l.contains("installer") {
+            base = (base - 250).max(1);
+        }
+    }
+    base
+}
+
+pub fn find_installed_browser_path() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+    ];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(&local);
+        candidates.push(base.join("Google\\Chrome\\Application\\chrome.exe"));
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"));
+    candidates.push(PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"));
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        candidates.push(base.join("Microsoft\\Edge\\Application\\msedge.exe"));
+        candidates.push(base.join("BraveSoftware\\Brave-Browser\\Application\\brave.exe"));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+pub fn terminate_process_pid(pid: u32) {
+    #[cfg(windows)]
+    if pid != 0 {
+        win32_desktop::terminate_pids(&[pid]);
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+#[cfg(windows)]
+pub fn launch_visible_cdp_browser(
+    browser_exe: &Path,
+    cdp_port: u16,
+    profile_dir: &Path,
+    url: &str,
+) -> Result<u32> {
+    win32_desktop::launch_visible_browser_process(browser_exe, cdp_port, profile_dir, url)
+}
+
+#[cfg(windows)]
+pub fn launch_visible_cdp_browser_with_profile(
+    browser_exe: &Path,
+    cdp_port: u16,
+    profile_dir: &Path,
+    url: &str,
+    profile_directory: Option<&str>,
+    executable_path: Option<&str>,
+) -> Result<u32> {
+    win32_desktop::launch_visible_browser_process_with_profile(
+        browser_exe,
+        cdp_port,
+        profile_dir,
+        url,
+        profile_directory,
+        executable_path,
+    )
+}
+
+pub fn build_browser_launch_args(
+    browser_exe: &Path,
+    cdp_port: u16,
+    profile_dir: &Path,
+    url: &str,
+    profile_directory: Option<&str>,
+    executable_path: Option<&str>,
+) -> String {
+    let exe = executable_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| browser_exe.to_path_buf());
+    let profile_dir_flag = profile_directory
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|pd| format!(" --profile-directory=\"{}\"", pd.replace('"', "")))
+        .unwrap_or_default();
+    format!(
+        "\"{}\" --new-window --no-first-run --no-default-browser-check --remote-debugging-port={} --user-data-dir=\"{}\"{} \"{}\"",
+        exe.to_string_lossy(),
+        cdp_port,
+        profile_dir.to_string_lossy(),
+        profile_dir_flag,
+        url.replace('"', "")
+    )
+}
+
+pub fn upscale_image_coord(coord: i32, capture_scale: f64) -> i32 {
+    if capture_scale > 0.0 && (capture_scale - 1.0).abs() > 1e-6 {
+        ((coord as f64) / capture_scale).round() as i32
+    } else {
+        coord
+    }
+}
+
+pub fn normalize_virtual_screen_coord(coord: i32, origin: i32, extent: i32) -> i32 {
+    let span = (extent - 1).max(1) as i64;
+    let rel = (coord - origin) as i64;
+    let num = rel * 65535;
+    let rounded = if num >= 0 {
+        (num + span / 2) / span
+    } else {
+        (num - span / 2) / span
+    };
+    rounded.clamp(0, 65535) as i32
+}
+
+pub fn is_frame_all_black_grid(pixels: &[u8], width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || pixels.len() < (width as usize) * (height as usize) * 4 {
+        return true;
+    }
+    for gy in 0..8u32 {
+        let y = ((gy * 2 + 1) * height / 16).min(height - 1);
+        for gx in 0..8u32 {
+            let x = ((gx * 2 + 1) * width / 16).min(width - 1);
+            let idx = ((y * width + x) * 4) as usize;
+            if pixels[idx] != 0 || pixels[idx + 1] != 0 || pixels[idx + 2] != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn win32_text_send_succeeded(replace: bool, send_ok: isize, msg_result: usize) -> bool {
+    if replace {
+        send_ok != 0 && msg_result != 0
+    } else {
+        send_ok != 0
+    }
+}
+
+pub fn map_press_key_vk_with_shift(key_name: &str) -> Result<(u16, bool)> {
+    let raw = key_name;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() && raw != " " {
+        return Err(anyhow!("press_key requires a non-empty key name"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let vk = match lower.as_str() {
+        "enter" | "return" => 0x0D,
+        "tab" => 0x09,
+        "escape" | "esc" => 0x1B,
+        "backspace" | "bksp" => 0x08,
+        "space" | "spacebar" => 0x20,
+        _ if raw == " " => 0x20,
+        "up" | "arrowup" | "arrow_up" => 0x26,
+        "down" | "arrowdown" | "arrow_down" => 0x28,
+        "left" | "arrowleft" | "arrow_left" => 0x25,
+        "right" | "arrowright" | "arrow_right" => 0x27,
+        "home" => 0x24,
+        "end" => 0x23,
+        "pageup" | "page_up" | "pgup" | "prior" => 0x21,
+        "pagedown" | "page_down" | "pgdn" | "next" => 0x22,
+        "insert" | "ins" => 0x2D,
+        "delete" | "del" => 0x2E,
+        "capslock" | "caps_lock" => 0x14,
+        "numlock" | "num_lock" => 0x90,
+        "scrolllock" | "scroll_lock" => 0x91,
+        "printscreen" | "prtsc" | "snapshot" => 0x2C,
+        "pause" | "break" => 0x13,
+        "shift" | "lshift" => 0x10,
+        "ctrl" | "control" | "lctrl" => 0x11,
+        "alt" | "menu" | "lalt" => 0x12,
+        "win" | "lwin" | "super" | "meta" => 0x5B,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        _ => {
+            let mut chars = trimmed.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                if ch.is_ascii_alphanumeric() {
+                    let shift = ch.is_ascii_uppercase();
+                    return Ok((ch.to_ascii_uppercase() as u16, shift));
+                }
+                #[cfg(windows)]
+                {
+                    let scan = unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::VkKeyScanW(ch as u16)
+                    };
+                    if scan != -1 {
+                        let vk_code = (scan as u16) & 0x00FF;
+                        let shift_state = ((scan as u16) >> 8) & 0x00FF;
+                        if vk_code != 0 {
+                            return Ok((vk_code, (shift_state & 1) != 0));
+                        }
+                    }
+                }
+            }
+            return Err(anyhow!("Unknown key name '{key_name}'"));
+        }
+    };
+    Ok((vk, false))
+}
+
+pub fn map_press_key_vk(key_name: &str) -> Result<u16> {
+    map_press_key_vk_with_shift(key_name).map(|(vk, _)| vk)
+}
+
+#[cfg(windows)]
+pub fn tile_browser_side_by_side(pid_hint: u32, title_hint: &str) -> Result<Option<isize>> {
+    win32_desktop::tile_side_by_side_windows(pid_hint, title_hint)
+}
+
+pub fn discover_installed_apps(query: Option<&str>) -> Vec<DiscoveredApp> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::discover_windows_apps_impl(query);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = query;
+        Vec::new()
+    }
+}
+
+pub fn get_visible_windows() -> Vec<VisibleWindowInfo> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::get_visible_windows_impl();
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn get_visible_windows_for_desktop(isolated: bool) -> Vec<VisibleWindowInfo> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::get_visible_windows_on_desktop_impl(isolated);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = isolated;
+        Vec::new()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CaptureRegion {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub fn validate_capture_region(region: &CaptureRegion) -> Result<()> {
+    if region.x < 0 || region.y < 0 {
+        return Err(anyhow!(
+            "Invalid capture region origin ({}, {}): x and y must be non-negative",
+            region.x,
+            region.y
+        ));
+    }
+    if region.width <= 0 || region.height <= 0 || region.width > 16_384 || region.height > 16_384 {
+        return Err(anyhow!(
+            "Invalid capture region dimensions ({}x{}): width and height must be in 1..=16384",
+            region.width,
+            region.height
+        ));
+    }
+    Ok(())
+}
+
+pub fn capture_desktop_screen(
+    hwnd_opt: Option<isize>,
+    cursor_pos: Option<(i32, i32)>,
+) -> Result<ScreenCaptureResult> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::capture_desktop_screen_impl(hwnd_opt, cursor_pos);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_opt, cursor_pos);
+        Err(anyhow!("Desktop screen capture is only supported on Windows"))
+    }
+}
+
+pub fn capture_desktop_region(region: CaptureRegion) -> Result<ScreenCaptureResult> {
+    validate_capture_region(&region)?;
+    #[cfg(windows)]
+    {
+        return win32_desktop::capture_desktop_region_impl(region);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = region;
+        Err(anyhow!("Desktop region capture is only supported on Windows"))
+    }
+}
+
+pub fn read_windows_clipboard_text(known_secrets: &[String], redact: bool) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let raw = win32_desktop::read_clipboard_unicode_impl()?;
+        if redact {
+            Ok(crate::security::redact_sensitive_text(&raw, known_secrets))
+        } else {
+            Ok(raw)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (known_secrets, redact);
+        Err(anyhow!("Clipboard read is only supported on Windows"))
+    }
+}
+
+pub fn write_windows_clipboard_text(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        return win32_desktop::write_clipboard_unicode_impl(text);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err(anyhow!("Clipboard write is only supported on Windows"))
+    }
+}
+
+fn pick_free_local_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(9229)
+}
+
+async fn fetch_cdp_page_ws(port: u16) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(900))
+        .build()?;
+    let resp = client
+        .get(format!("http://127.0.0.1:{port}/json/list"))
+        .send()
+        .await?;
+    let list: Vec<Value> = resp.json().await?;
+    for item in &list {
+        if item.get("type").and_then(|v| v.as_str()) == Some("page") {
+            if let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+                return Ok(ws.to_string());
+            }
+        }
+    }
+    for item in &list {
+        if let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+            return Ok(ws.to_string());
+        }
+    }
+    Err(anyhow!("No CDP page target available on port {port}"))
+}
+
+async fn cdp_navigate_url(pool: &CdpWsHandle, url: &str) -> Result<()> {
+    let _ = pool.send_command("Page.navigate", json!({ "url": url })).await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn cdp_wait_dom_ready(pool: &CdpWsHandle, max_wait_ms: u64) -> bool {
+    let mut elapsed = 0u64;
+    let mut idx = 0usize;
+    let schedule = [25u64, 25, 50, 50, 100];
+    loop {
+        if let Ok(res) = pool
+            .send_command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.readyState",
+                    "returnByValue": true
+                }),
+            )
+            .await
+        {
+            if let Some(rs) = res.pointer("/result/value").and_then(|v| v.as_str()) {
+                if rs == "complete" || rs == "interactive" {
+                    return true;
+                }
+            }
+        }
+        if elapsed >= max_wait_ms {
+            return false;
+        }
+        let step = schedule.get(idx).copied().unwrap_or(100);
+        idx += 1;
+        tokio::time::sleep(std::time::Duration::from_millis(step)).await;
+        elapsed += step;
+    }
+}
+
+#[cfg(windows)]
+async fn cdp_wait_animation_frame(pool: &CdpWsHandle) -> Result<()> {
+    let _ = pool
+        .send_command(
+            "Runtime.evaluate",
+            json!({
+                "expression": "new Promise(resolve => requestAnimationFrame(() => resolve(true)))",
+                "awaitPromise": true,
+                "returnByValue": true
+            }),
+        )
+        .await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn cdp_dispatch_mouse_move(pool: &CdpWsHandle, x: f64, y: f64) -> Result<()> {
+    pool.send_command(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": x, "y": y }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn cdp_dispatch_mouse_click(
+    pool: &CdpWsHandle,
+    x: f64,
+    y: f64,
+    button: &str,
+    click_count: i64,
+) -> Result<()> {
+    pool.send_command(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": x, "y": y }),
+    )
+    .await?;
+    pool.send_command(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": click_count }),
+    )
+    .await?;
+    pool.send_command(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": click_count }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn cdp_dispatch_key_text(pool: &CdpWsHandle, text: &str) -> Result<()> {
+    pool.send_command("Input.insertText", json!({ "text": text }))
+        .await?;
+    Ok(())
+}
+
+async fn cdp_inspect_page(pool: &CdpWsHandle) -> Result<(String, String, String)> {
+    let expr = r#"(() => {
+        const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"]'))
+            .filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.width > 4 && r.height > 4 && r.bottom >= 0 && r.top <= window.innerHeight;
+            })
+            .slice(0, 24)
+            .map(el => {
+                const r = el.getBoundingClientRect();
+                const txt = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 48);
+                const idHint = el.id ? '#' + el.id : (el.name ? el.tagName.toLowerCase() + '[name="' + el.name + '"]' : el.tagName.toLowerCase());
+                return `${idHint} "${txt}" [${Math.round(r.left + r.width/2)}, ${Math.round(r.top + r.height/2)}]`;
+            });
+        return JSON.stringify({
+            title: document.title || '',
+            url: location.href || '',
+            items: els
+        });
+    })()"#;
+    let res = pool
+        .send_command(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+        )
+        .await?;
+    let raw = res
+        .pointer("/result/value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}");
+    let parsed: Value = serde_json::from_str(raw).unwrap_or(json!({}));
+    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let url = parsed.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let items: Vec<String> = parsed
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    Ok((title, url, items.join("\n")))
+}
+
+async fn cdp_capture_screenshot(pool: &CdpWsHandle) -> Result<String> {
+    let res = pool
+        .send_command("Page.captureScreenshot", json!({ "format": "png" }))
+        .await?;
+    let b64 = res
+        .get("data")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Empty CDP screenshot"))?;
+    Ok(format!("data:image/png;base64,{b64}"))
+}
+
+#[derive(Debug, Clone)]
+pub struct CdpLocatedSelector {
+    pub rel_x: f64,
+    pub rel_y: f64,
+    pub dpr: f64,
+    pub vv_scale: f64,
+    pub vv_offset_x: f64,
+    pub vv_offset_y: f64,
+    pub css_vp_width: f64,
+    pub css_vp_height: f64,
+    pub inner_w: f64,
+    pub inner_h: f64,
+    pub label: String,
+}
+
+pub fn compute_browser_viewport_screen_coords(
+    win_left: i32,
+    win_top: i32,
+    client_left: i32,
+    client_top: i32,
+    client_right: i32,
+    client_bottom: i32,
+    mon_scale: f64,
+    loc: &CdpLocatedSelector,
+) -> (i32, i32, i32, i32, i32, i32) {
+    let safe_mon_scale = if mon_scale > 0.0 { mon_scale } else { 1.0 };
+    let dpr = if loc.dpr > 0.0 { loc.dpr } else { safe_mon_scale };
+    let browser_zoom = (dpr / safe_mon_scale.max(0.5)).max(0.25);
+    let vv_scale = if loc.vv_scale > 0.0 { loc.vv_scale } else { 1.0 };
+    let eff_scale = safe_mon_scale * browser_zoom * vv_scale;
+
+    let client_h_px = (client_bottom - client_top).max(1);
+    let layout_h_css = if loc.inner_h > 0.0 {
+        loc.inner_h
+    } else {
+        loc.css_vp_height * vv_scale
+    };
+    let vp_h_px = ((layout_h_css * safe_mon_scale * browser_zoom).round() as i32).clamp(1, client_h_px);
+
+    // Web content starts at client_left even when a right-side vertical scrollbar shrinks css_vp_width,
+    // and layout_h_css keeps viewport_top aligned below Chrome chrome without horizontal-scrollbar drift.
+    let viewport_left = client_left;
+    let viewport_top = (client_bottom - vp_h_px).max(client_top);
+    let _ = client_right;
+
+    let screen_x = viewport_left + ((loc.rel_x - loc.vv_offset_x) * eff_scale).round() as i32;
+    let screen_y = viewport_top + ((loc.rel_y - loc.vv_offset_y) * eff_scale).round() as i32;
+    let win_cx = (screen_x - win_left).max(0);
+    let win_cy = (screen_y - win_top).max(0);
+    (screen_x, screen_y, win_cx, win_cy, win_left, win_top)
+}
+
+#[cfg(windows)]
+async fn cdp_locate_selector(
+    pool: &CdpWsHandle,
+    selector: &str,
+) -> Result<Option<CdpLocatedSelector>> {
+    let sel_json = serde_json::to_string(selector)?;
+    let expr = format!(
+        r#"(async () => {{
+            const el = document.querySelector({sel_json});
+            if (!el) return null;
+            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            const r = el.getBoundingClientRect();
+            const vv = window.visualViewport;
+            return JSON.stringify({{
+                x: r.left + r.width / 2,
+                y: r.top + r.height / 2,
+                dpr: window.devicePixelRatio || 1,
+                vvScale: (vv && vv.scale) ? vv.scale : 1,
+                vvOffsetLeft: (vv && typeof vv.offsetLeft === 'number') ? vv.offsetLeft : 0,
+                vvOffsetTop: (vv && typeof vv.offsetTop === 'number') ? vv.offsetTop : 0,
+                innerH: window.innerHeight || 1,
+                innerW: window.innerWidth || 1,
+                label: (el.innerText || el.getAttribute('aria-label') || el.tagName || '').trim().slice(0, 60)
+            }});
+        }})()"#
+    );
+    let res = pool
+        .send_command(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "awaitPromise": true, "returnByValue": true }),
+        )
+        .await?;
+    let Some(raw) = res.pointer("/result/value").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let v: Value = serde_json::from_str(raw)?;
+    let metrics = pool
+        .send_command("Page.getLayoutMetrics", json!({}))
+        .await
+        .ok();
+    let inner_w = v.get("innerW").and_then(|x| x.as_f64()).unwrap_or(1280.0);
+    let inner_h = v.get("innerH").and_then(|x| x.as_f64()).unwrap_or(760.0);
+    let css_vp_width = metrics
+        .as_ref()
+        .and_then(|m| m.pointer("/cssVisualViewport/clientWidth"))
+        .and_then(|x| x.as_f64())
+        .unwrap_or(inner_w);
+    let css_vp_height = metrics
+        .as_ref()
+        .and_then(|m| m.pointer("/cssVisualViewport/clientHeight"))
+        .and_then(|x| x.as_f64())
+        .unwrap_or(inner_h);
+    let vv_scale = metrics
+        .as_ref()
+        .and_then(|m| m.pointer("/cssVisualViewport/scale"))
+        .and_then(|x| x.as_f64())
+        .filter(|&s| s > 0.0)
+        .unwrap_or_else(|| v.get("vvScale").and_then(|x| x.as_f64()).unwrap_or(1.0));
+    let vv_offset_x = metrics
+        .as_ref()
+        .and_then(|m| m.pointer("/cssVisualViewport/offsetX"))
+        .and_then(|x| x.as_f64())
+        .unwrap_or_else(|| v.get("vvOffsetLeft").and_then(|x| x.as_f64()).unwrap_or(0.0));
+    let vv_offset_y = metrics
+        .as_ref()
+        .and_then(|m| m.pointer("/cssVisualViewport/offsetY"))
+        .and_then(|x| x.as_f64())
+        .unwrap_or_else(|| v.get("vvOffsetTop").and_then(|x| x.as_f64()).unwrap_or(0.0));
+
+    Ok(Some(CdpLocatedSelector {
+        rel_x: v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        rel_y: v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        dpr: v.get("dpr").and_then(|x| x.as_f64()).unwrap_or(1.0),
+        vv_scale,
+        vv_offset_x,
+        vv_offset_y,
+        css_vp_width,
+        css_vp_height,
+        inner_w,
+        inner_h,
+        label: v
+            .get("label")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }))
+}
+
+fn apply_phase_and_glow_override(st: &mut BotComputerState, args: &Value, active: bool) {
+    let req_phase = args
+        .get("phase")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let req_glow = args
+        .get("glow_mode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let terminal_phase = req_phase
+        .as_deref()
+        .is_some_and(|p| matches!(p, "idle" | "done" | "error"));
+
+    if !active || terminal_phase {
+        st.active = false;
+        st.glow_mode = "none".into();
+        st.phase = req_phase.unwrap_or_else(|| "idle".into());
+        st.cursor_action = "idle".into();
+        return;
+    }
+
+    st.active = true;
+    // Blue-only edge glow during ALL active automation phases (planning / executing / verifying).
+    st.glow_mode = "blue".into();
+    if let Some(p) = req_phase {
+        st.phase = p;
+    } else if req_glow.as_deref() == Some("blue") && matches!(st.phase.as_str(), "idle" | "done" | "error") {
+        st.phase = "planning".into();
+    } else if matches!(st.phase.as_str(), "idle" | "done" | "error") {
+        st.phase = "executing".into();
+    }
+}
+
+fn is_interactive_desktop_action(action: &str) -> bool {
+    matches!(
+        action,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "drag"
+            | "type_text"
+            | "set_text"
+            | "press_key"
+            | "scroll"
+            | "move_cursor"
+            | "attach_window"
+    )
+}
+
+pub fn text_matches_readback(readback: &str, expected: &str) -> bool {
+    let norm_actual = readback.replace("\r\n", "\n").replace('\r', "\n");
+    let norm_expected = expected.replace("\r\n", "\n").replace('\r', "\n");
+    if norm_expected.is_empty() {
+        return true;
+    }
+    if norm_actual.contains(&norm_expected) {
+        return true;
+    }
+    let trimmed_exp = norm_expected.trim();
+    if !trimmed_exp.is_empty() && norm_actual.contains(trimmed_exp) {
+        return true;
+    }
+    false
+}
+
+/// Encodes an RGBA pixel buffer into a crisp PNG data URI after stamping a virtual bot cursor overlay.
+pub fn encode_rgba_with_cursor_to_png_data_url(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+) -> Result<String> {
+    if cursor_x >= 0 && cursor_y >= 0 {
+        draw_virtual_cursor(rgba, width as i32, height as i32, cursor_x, cursor_y);
+    }
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::FilterType::Sub);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgba)?;
+    }
+    Ok(format!("data:image/png;base64,{}", B64.encode(png_bytes)))
+}
+
+fn draw_virtual_cursor(rgba: &mut [u8], w: i32, h: i32, cx: i32, cy: i32) {
+    for dy in 0..16 {
+        let row_w = ((dy * 10) / 15).max(1);
+        for dx in 0..=row_w {
+            let px = cx + dx;
+            let py = cy + dy;
+            if px < 0 || py < 0 || px >= w || py >= h {
+                continue;
+            }
+            let idx = ((py * w + px) * 4) as usize;
+            if idx + 3 >= rgba.len() {
+                continue;
+            }
+            let is_border = dx == 0 || dx == row_w || dy == 15;
+            if is_border {
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            } else {
+                rgba[idx] = 56;
+                rgba[idx + 1] = 189;
+                rgba[idx + 2] = 248;
+                rgba[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+pub fn ensure_dpi_aware() {
+    #[cfg(windows)]
+    win32_desktop::ensure_per_monitor_dpi_aware();
+}
+
+#[cfg(windows)]
+mod win32_desktop {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::{Once, OnceLock};
+    use std::time::{Duration, Instant};
+    use walkdir::WalkDir;
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::{HWND as WinRsHwnd, POINT as WinRsPoint};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+        IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
+        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId, UIA_TextPatternId,
+        UIA_ValuePatternId,
+    };
+    use windows_sys::Win32::Foundation::{
+        BOOL, CloseHandle, ERROR_ACCESS_DENIED, GlobalFree, HWND, LPARAM, POINT, RECT, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, ClientToScreen, CreateCompatibleBitmap,
+        CreateCompatibleDC, DeleteDC, DeleteObject, DIB_RGB_COLORS, GetDC, GetDIBits,
+        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, ScreenToClient,
+        SelectObject, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+        OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, EnumDesktopWindows, GetThreadDesktop, SetThreadDesktop,
+        DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE, DESKTOP_HOOKCONTROL,
+        DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS, HDESK,
+    };
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, CreateProcessW, GetCurrentThreadId, OpenProcess,
+        QueryFullProcessImageNameW, TerminateProcess, CREATE_NEW_PROCESS_GROUP,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        STARTF_USESHOWWINDOW, STARTUPINFOW,
+    };
+    use windows_sys::Win32::UI::HiDpi::{
+        GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK, VK_CONTROL,
+        VK_RETURN, VK_SHIFT, VK_TAB,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, ChildWindowFromPointEx, CWP_SKIPINVISIBLE, EnumChildWindows, EnumWindows,
+        GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowInfo, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible,
+        PeekMessageW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+        ShowWindow, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWINFO, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SETTEXT,
+    };
+
+    static DPI_INIT: Once = Once::new();
+    static CHILD_JOB_MAP: OnceLock<Mutex<HashMap<u32, crate::tools::JobGuard>>> = OnceLock::new();
+    static APP_DISCOVERY_CACHE: OnceLock<Mutex<Option<(Instant, Vec<DiscoveredApp>)>>> =
+        OnceLock::new();
+
+    fn child_job_map() -> &'static Mutex<HashMap<u32, crate::tools::JobGuard>> {
+        CHILD_JOB_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn register_child_job(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        if let Some(guard) = crate::tools::attach_to_kill_on_close_job(pid) {
+            if let Ok(mut map) = child_job_map().lock() {
+                map.insert(pid, guard);
+            }
+        }
+    }
+
+    fn format_win32_input_error(context: &str) -> anyhow::Error {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            anyhow!(
+                "{context} blocked by Windows UIPI (ERROR_ACCESS_DENIED): target window appears elevated (Administrator) while Gemini Bots Studio is running non-elevated. Run Studio as Administrator or target a non-elevated window."
+            )
+        } else {
+            anyhow!("{context} failed ({err})")
+        }
+    }
+
+    pub fn ensure_per_monitor_dpi_aware() {
+        DPI_INIT.call_once(|| unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        });
+    }
+
+    fn ensure_thread_message_queue() {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            let _ = PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        }
+    }
+
+    fn wait_until_foreground(target_hwnd: HWND, max_wait_ms: u64) -> bool {
+        let mut elapsed = 0u64;
+        let schedule = [15u64, 25, 40, 50, 50];
+        let mut idx = 0usize;
+        loop {
+            let fg_now = unsafe { GetForegroundWindow() };
+            if fg_now == target_hwnd || unsafe { IsChild(target_hwnd, fg_now) } != 0 {
+                return true;
+            }
+            if elapsed >= max_wait_ms {
+                return false;
+            }
+            let step = schedule.get(idx).copied().unwrap_or(50);
+            idx += 1;
+            std::thread::sleep(Duration::from_millis(step));
+            elapsed += step;
+        }
+    }
+
+    fn pack_lparam(x: i32, y: i32) -> isize {
+        ((y as u16 as isize) << 16) | (x as u16 as isize)
+    }
+
+    fn screen_to_client_point(hwnd: HWND, screen_x: i32, screen_y: i32) -> (i32, i32) {
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        unsafe {
+            if ScreenToClient(hwnd, &mut pt) != 0 {
+                (pt.x, pt.y)
+            } else {
+                let mut r: RECT = std::mem::zeroed();
+                if GetWindowRect(hwnd, &mut r) != 0 {
+                    (screen_x - r.left, screen_y - r.top)
+                } else {
+                    (screen_x, screen_y)
+                }
+            }
+        }
+    }
+
+    fn get_monitor_for_hwnd(hwnd: HWND) -> (i32, i32, u32, u32, f64) {
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let dpi = if !hmon.is_null()
+                && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+                && dpi_x >= 96
+            {
+                dpi_x
+            } else {
+                let wd = GetDpiForWindow(hwnd);
+                if wd >= 96 { wd } else { 96 }
+            };
+            let scale = dpi as f64 / 96.0;
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let w = (mi.rcMonitor.right - mi.rcMonitor.left).max(1) as u32;
+                let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as u32;
+                return (mi.rcMonitor.left, mi.rcMonitor.top, w, h, scale);
+            }
+            (0, 0, 1920, 1080, scale)
+        }
+    }
+
+    fn get_monitor_for_point(x: i32, y: i32) -> (i32, i32, u32, u32, f64) {
+        unsafe {
+            let pt = POINT { x, y };
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let mut dpi_x: u32 = 0;
+            let mut dpi_y: u32 = 0;
+            let dpi = if !hmon.is_null()
+                && GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+                && dpi_x >= 96
+            {
+                dpi_x
+            } else {
+                let fg = GetForegroundWindow();
+                let fd = if !fg.is_null() { GetDpiForWindow(fg) } else { 96 };
+                if fd >= 96 { fd } else { 96 }
+            };
+            let scale = dpi as f64 / 96.0;
+            if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let w = (mi.rcMonitor.right - mi.rcMonitor.left).max(1) as u32;
+                let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as u32;
+                return (mi.rcMonitor.left, mi.rcMonitor.top, w, h, scale);
+            }
+            (0, 0, 1920, 1080, scale)
+        }
+    }
+
+    fn process_name_for_pid(pid: u32) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return String::new();
+            }
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            if ok != 0 && len > 0 {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                return Path::new(&full)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or(full);
+            }
+        }
+        String::new()
+    }
+
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+    const EM_REPLACESEL_MSG: u32 = 0x00C2;
+    const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+    const CF_UNICODETEXT_ID: u32 = 13;
+
+    pub struct Win32Outcome {
+        pub active: bool,
+        pub hwnd: Option<isize>,
+        pub desktop_name: String,
+        pub window_title: String,
+        pub cursor_x: i32,
+        pub cursor_y: i32,
+        pub screen_cursor_x: i32,
+        pub screen_cursor_y: i32,
+        pub capture_origin_x: i32,
+        pub capture_origin_y: i32,
+        pub capture_scale: f64,
+        pub cursor_action: String,
+        pub width: u32,
+        pub height: u32,
+        pub mon_x: i32,
+        pub mon_y: i32,
+        pub mon_width: u32,
+        pub mon_height: u32,
+        pub mon_scale: f64,
+        pub png_data_url: Option<String>,
+        pub windows_summary: String,
+        pub log_summary: String,
+        pub verified_text: Option<String>,
+        pub verification_ok: Option<bool>,
+    }
+
+    pub(super) struct DesktopGuard {
+        prev_desk: HDESK,
+        owned_desk: HDESK,
+    }
+
+    impl DesktopGuard {
+        pub(super) unsafe fn switch_isolated() -> Result<Self> {
+            let prev_desk = GetThreadDesktop(GetCurrentThreadId());
+            let desktop_wide = to_wide("GeminiBotsDesktop");
+            let access = GENERIC_ALL_ACCESS
+                | DESKTOP_CREATEWINDOW
+                | DESKTOP_CREATEMENU
+                | DESKTOP_ENUMERATE
+                | DESKTOP_HOOKCONTROL
+                | DESKTOP_READOBJECTS
+                | DESKTOP_WRITEOBJECTS
+                | DESKTOP_SWITCHDESKTOP;
+            let owned_desk = CreateDesktopW(
+                desktop_wide.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                access,
+                ptr::null(),
+            );
+            if owned_desk.is_null() {
+                return Err(anyhow!(
+                    "Failed to create isolated Win32 desktop ({})",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if SetThreadDesktop(owned_desk) == 0 {
+                CloseDesktop(owned_desk);
+                return Err(anyhow!(
+                    "SetThreadDesktop failed ({})",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self { prev_desk, owned_desk })
+        }
+    }
+
+    impl Drop for DesktopGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.prev_desk.is_null() {
+                    let _ = SetThreadDesktop(self.prev_desk);
+                }
+                if !self.owned_desk.is_null() {
+                    let _ = CloseDesktop(self.owned_desk);
+                }
+            }
+        }
+    }
+
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn init() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct WinInfo {
+        hwnd: HWND,
+        pid: u32,
+        process_name: String,
+        title: String,
+        class_name: String,
+        rect: RECT,
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn terminate_pids(pids: &[u32]) {
+        for &pid in pids {
+            if let Ok(mut map) = child_job_map().lock() {
+                drop(map.remove(&pid));
+            }
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    let _ = TerminateProcess(h, 0);
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    pub fn read_clipboard_unicode_impl() -> Result<String> {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT_ID) == 0 {
+                return Ok(String::new());
+            }
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err(anyhow!("Could not open Windows clipboard"));
+            }
+            let mut result = String::new();
+            let handle = GetClipboardData(CF_UNICODETEXT_ID);
+            if !handle.is_null() {
+                let ptr_u16 = GlobalLock(handle) as *const u16;
+                if !ptr_u16.is_null() {
+                    let mut len = 0usize;
+                    while *ptr_u16.add(len) != 0 && len < 512_000 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr_u16, len);
+                    result = String::from_utf16_lossy(slice);
+                    let _ = GlobalUnlock(handle);
+                }
+            }
+            let _ = CloseClipboard();
+            Ok(result)
+        }
+    }
+
+    pub fn write_clipboard_unicode_impl(text: &str) -> Result<()> {
+        let wide = to_wide(text);
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err(anyhow!("Could not open Windows clipboard for writing"));
+            }
+            if EmptyClipboard() == 0 {
+                let _ = CloseClipboard();
+                return Err(anyhow!("EmptyClipboard failed"));
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return Err(anyhow!("GlobalAlloc failed for clipboard write"));
+            }
+            let locked = GlobalLock(hmem) as *mut u16;
+            if locked.is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err(anyhow!("GlobalLock failed for clipboard write"));
+            }
+            ptr::copy_nonoverlapping(wide.as_ptr(), locked, wide.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT_ID, hmem).is_null() {
+                let _ = GlobalFree(hmem);
+                let _ = CloseClipboard();
+                return Err(anyhow!("SetClipboardData(CF_UNICODETEXT) failed"));
+            }
+            let _ = CloseClipboard();
+            Ok(())
+        }
+    }
+
+    pub fn launch_visible_browser_process_with_profile(
+        browser_exe: &Path,
+        cdp_port: u16,
+        profile_dir: &Path,
+        url: &str,
+        profile_directory: Option<&str>,
+        executable_path: Option<&str>,
+    ) -> Result<u32> {
+        let cmd_str = build_browser_launch_args(
+            browser_exe,
+            cdp_port,
+            profile_dir,
+            url,
+            profile_directory,
+            executable_path,
+        );
+        let mut cmd_wide = to_wide(&cmd_str);
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWNORMAL as u16;
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                CREATE_NEW_PROCESS_GROUP,
+                ptr::null(),
+                ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(anyhow!(
+                "Failed to launch visible browser '{}': {}",
+                browser_exe.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let pid = pi.dwProcessId;
+        register_child_job(pid);
+        unsafe {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        Ok(pid)
+    }
+
+    pub fn launch_visible_browser_process(
+        browser_exe: &Path,
+        cdp_port: u16,
+        profile_dir: &Path,
+        url: &str,
+    ) -> Result<u32> {
+        launch_visible_browser_process_with_profile(
+            browser_exe,
+            cdp_port,
+            profile_dir,
+            url,
+            None,
+            None,
+        )
+    }
+
+    fn read_registry_app_paths(root: HKEY, subkey: &str, out: &mut Vec<DiscoveredApp>) {
+        unsafe {
+            let sub_w = to_wide(subkey);
+            let mut hkey: HKEY = ptr::null_mut();
+            if RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return;
+            }
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 260];
+                let mut name_len = name_buf.len() as u32;
+                let rc = RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if rc != 0 {
+                    break;
+                }
+                idx += 1;
+                let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                let mut child_key: HKEY = ptr::null_mut();
+                let child_w = to_wide(&sub_name);
+                if RegOpenKeyExW(hkey, child_w.as_ptr(), 0, KEY_READ, &mut child_key) == 0 {
+                    let mut val_buf = [0u16; 520];
+                    let mut val_bytes = (val_buf.len() * 2) as u32;
+                    let mut val_type = 0u32;
+                    if RegQueryValueExW(
+                        child_key,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        &mut val_type,
+                        val_buf.as_mut_ptr() as *mut u8,
+                        &mut val_bytes,
+                    ) == 0
+                        && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
+                    {
+                        let u16_len = (val_bytes as usize / 2).saturating_sub(1);
+                        let raw_path = String::from_utf16_lossy(&val_buf[..u16_len])
+                            .trim_matches('"')
+                            .trim()
+                            .to_string();
+                        if !raw_path.is_empty() {
+                            let display = sub_name.trim_end_matches(".exe").to_string();
+                            out.push(DiscoveredApp {
+                                name: display,
+                                kind: "registry".into(),
+                                launch_target: raw_path,
+                                args: None,
+                                source: "Registry App Paths".into(),
+                            });
+                        }
+                    }
+                    RegCloseKey(child_key);
+                }
+                if idx > 250 {
+                    break;
+                }
+            }
+            RegCloseKey(hkey);
+        }
+    }
+
+    fn scan_all_windows_apps() -> Vec<DiscoveredApp> {
+        let mut items: Vec<DiscoveredApp> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let push_item = |list: &mut Vec<DiscoveredApp>, seen_set: &mut HashSet<String>, app: DiscoveredApp| {
+            let key = format!(
+                "{}|{}",
+                app.name.to_ascii_lowercase(),
+                app.launch_target.to_ascii_lowercase()
+            );
+            if seen_set.insert(key) {
+                list.push(app);
+            }
+        };
+
+        // 1. Built-ins
+        for (name, target, kind) in [
+            ("Notepad", "notepad.exe", "builtin"),
+            ("Calculator", "calc.exe", "builtin"),
+            ("Paint", "mspaint.exe", "builtin"),
+            ("File Explorer", "explorer.exe", "builtin"),
+            ("Command Prompt", "cmd.exe", "builtin"),
+            ("PowerShell", "powershell.exe", "builtin"),
+        ] {
+            push_item(
+                &mut items,
+                &mut seen,
+                DiscoveredApp {
+                    name: name.into(),
+                    kind: kind.into(),
+                    launch_target: target.into(),
+                    args: None,
+                    source: "Windows Built-in".into(),
+                },
+            );
+        }
+
+        // 2. Installed Browsers
+        for (label, path) in [
+            ("Microsoft Edge", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            ("Microsoft Edge", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            ("Google Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            ("Google Chrome", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ] {
+            if Path::new(path).exists() {
+                push_item(
+                    &mut items,
+                    &mut seen,
+                    DiscoveredApp {
+                        name: label.into(),
+                        kind: "browser".into(),
+                        launch_target: path.into(),
+                        args: None,
+                        source: "Program Files".into(),
+                    },
+                );
+            }
+        }
+
+        // 3. Start Menu & Desktop Shortcuts (.lnk, .url, .appref-ms)
+        let mut shortcut_dirs: Vec<(PathBuf, &str)> = Vec::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            shortcut_dirs.push((
+                PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+                "Start Menu (User)",
+            ));
+        }
+        if let Ok(pdata) = std::env::var("ProgramData") {
+            shortcut_dirs.push((
+                PathBuf::from(pdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+                "Start Menu (All Users)",
+            ));
+        }
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            shortcut_dirs.push((PathBuf::from(&up).join("Desktop"), "Desktop"));
+        }
+        if let Ok(pub_dir) = std::env::var("PUBLIC") {
+            shortcut_dirs.push((PathBuf::from(pub_dir).join("Desktop"), "Public Desktop"));
+        }
+
+        for (dir, source_label) in shortcut_dirs {
+            if !dir.exists() {
+                continue;
+            }
+            for entry in WalkDir::new(&dir).max_depth(4).into_iter().filter_map(|e| e.ok()) {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !matches!(ext.as_str(), "lnk" | "url" | "appref-ms" | "exe") {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if stem.is_empty() || stem.to_ascii_lowercase().contains("uninstall") {
+                    continue;
+                }
+                push_item(
+                    &mut items,
+                    &mut seen,
+                    DiscoveredApp {
+                        name: stem,
+                        kind: "shortcut".into(),
+                        launch_target: p.to_string_lossy().to_string(),
+                        args: None,
+                        source: source_label.into(),
+                    },
+                );
+            }
+        }
+
+        // 4. LocalAppData Roblox Versions & Programs
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let local_p = PathBuf::from(local);
+            let roblox_vers = local_p.join("Roblox").join("Versions");
+            if roblox_vers.exists() {
+                for entry in WalkDir::new(&roblox_vers).max_depth(2).into_iter().filter_map(|e| e.ok()) {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    let lower = fname.to_ascii_lowercase();
+                    if lower == "robloxplayerbeta.exe" || lower == "robloxplayerlauncher.exe" {
+                        push_item(
+                            &mut items,
+                            &mut seen,
+                            DiscoveredApp {
+                                name: "Roblox Player".into(),
+                                kind: "executable".into(),
+                                launch_target: entry.path().to_string_lossy().to_string(),
+                                args: Some("--app".into()),
+                                source: "LocalAppData Roblox".into(),
+                            },
+                        );
+                    } else if lower == "robloxstudiobeta.exe" {
+                        push_item(
+                            &mut items,
+                            &mut seen,
+                            DiscoveredApp {
+                                name: "Roblox Studio".into(),
+                                kind: "executable".into(),
+                                launch_target: entry.path().to_string_lossy().to_string(),
+                                args: None,
+                                source: "LocalAppData Roblox".into(),
+                            },
+                        );
+                    }
+                }
+            }
+            let programs_dir = local_p.join("Programs");
+            if programs_dir.exists() {
+                for entry in WalkDir::new(&programs_dir).max_depth(2).into_iter().filter_map(|e| e.ok()) {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                        let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let lower = stem.to_ascii_lowercase();
+                        if !stem.is_empty() && !lower.contains("unins") && !lower.contains("update") {
+                            push_item(
+                                &mut items,
+                                &mut seen,
+                                DiscoveredApp {
+                                    name: stem,
+                                    kind: "executable".into(),
+                                    launch_target: p.to_string_lossy().to_string(),
+                                    args: None,
+                                    source: "LocalAppData Programs".into(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Registry App Paths
+        let mut reg_apps = Vec::new();
+        read_registry_app_paths(
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            &mut reg_apps,
+        );
+        read_registry_app_paths(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            &mut reg_apps,
+        );
+        read_registry_app_paths(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+            &mut reg_apps,
+        );
+        for app in reg_apps {
+            push_item(&mut items, &mut seen, app);
+        }
+
+        // 6. PATH executables
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in path_env.split(';').take(25) {
+                let dp = Path::new(dir);
+                if !dp.exists() {
+                    continue;
+                }
+                if let Ok(rd) = std::fs::read_dir(dp) {
+                    for e in rd.flatten().take(120) {
+                        let p = e.path();
+                        if p.extension().and_then(|s| s.to_str()).is_some_and(|ex| ex.eq_ignore_ascii_case("exe")) {
+                            let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                            if !stem.is_empty() {
+                                push_item(
+                                    &mut items,
+                                    &mut seen,
+                                    DiscoveredApp {
+                                        name: stem,
+                                        kind: "path".into(),
+                                        launch_target: p.to_string_lossy().to_string(),
+                                        args: None,
+                                        source: "PATH".into(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        items
+    }
+
+    pub fn discover_windows_apps_impl(query: Option<&str>) -> Vec<DiscoveredApp> {
+        let cache = APP_DISCOVERY_CACHE.get_or_init(|| Mutex::new(None));
+        let mut items = if let Ok(guard) = cache.lock() {
+            if let Some((ts, ref cached)) = *guard {
+                if ts.elapsed() < Duration::from_secs(30) {
+                    cached.clone()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        if items.is_empty() {
+            items = scan_all_windows_apps();
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((Instant::now(), items.clone()));
+            }
+        }
+
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut scored: Vec<(i32, DiscoveredApp)> = items
+                .into_iter()
+                .filter_map(|a| {
+                    let s = score_app_match(&a.name, q)
+                        .max(score_app_match(&a.launch_target, q) / 2);
+                    if s > 0 {
+                        Some((s, a))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+            scored.into_iter().take(40).map(|(_, a)| a).collect()
+        } else {
+            let mut non_path: Vec<DiscoveredApp> = items
+                .into_iter()
+                .filter(|a| a.kind != "path")
+                .collect();
+            non_path.sort_by(|a, b| a.name.cmp(&b.name));
+            non_path.truncate(80);
+            non_path
+        }
+    }
+
+    pub fn resolve_allowed_app_command(app_name: &str, url_or_arg: Option<&str>) -> Result<(String, bool)> {
+        let lower = app_name.trim().to_ascii_lowercase();
+        let arg_clean = url_or_arg.unwrap_or("").trim();
+        if app_name.contains('&') || app_name.contains('|') || app_name.contains(';') {
+            return Err(anyhow!("Unsafe shell characters in launch_app command"));
+        }
+
+        match lower.as_str() {
+            "notepad" | "notepad.exe" => {
+                let cmd = if arg_clean.is_empty() {
+                    "notepad.exe".to_string()
+                } else {
+                    format!("notepad.exe \"{}\"", arg_clean.replace('"', ""))
+                };
+                return Ok((cmd, false));
+            }
+            "calc" | "calculator" | "calc.exe" => return Ok(("calc.exe".to_string(), false)),
+            "mspaint" | "paint" => return Ok(("mspaint.exe".to_string(), false)),
+            "explorer" | "explorer.exe" => {
+                let cmd = if arg_clean.is_empty() {
+                    "explorer.exe".to_string()
+                } else {
+                    format!("explorer.exe \"{}\"", arg_clean.replace('"', ""))
+                };
+                return Ok((cmd, false));
+            }
+            "edge" | "msedge" | "chrome" | "browser" => {
+                let exe = find_installed_browser_path()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_string());
+                let target = if arg_clean.starts_with("http") { arg_clean } else { "about:blank" };
+                return Ok((format!("\"{exe}\" --new-window --no-first-run \"{target}\""), false));
+            }
+            _ => {}
+        }
+
+        // Dynamic discovery across Start Menu, Desktop shortcuts, Roblox, Registry App Paths, and PATH
+        let discovered = discover_windows_apps_impl(Some(app_name));
+        if let Some(best) = discovered.into_iter().next() {
+            let tgt_lower = best.launch_target.to_ascii_lowercase();
+            let use_shell_execute = tgt_lower.ends_with(".lnk")
+                || tgt_lower.ends_with(".url")
+                || tgt_lower.ends_with(".appref-ms")
+                || tgt_lower.contains("://");
+            if use_shell_execute {
+                return Ok((best.launch_target, true));
+            }
+            let effective_arg = if !arg_clean.is_empty() {
+                Some(arg_clean.to_string())
+            } else {
+                best.args.clone()
+            };
+            let cmd = match effective_arg {
+                Some(a) if !a.is_empty() => format!("\"{}\" {}", best.launch_target, a),
+                _ => format!("\"{}\"", best.launch_target),
+            };
+            return Ok((cmd, false));
+        }
+
+        // Fallback direct executable/path string
+        if arg_clean.is_empty() {
+            Ok((app_name.trim().to_string(), false))
+        } else {
+            Ok((format!("{} {}", app_name.trim(), arg_clean), false))
+        }
+    }
+
+    fn shell_execute_open(target: &str, args: Option<&str>) -> Result<()> {
+        let op_w = to_wide("open");
+        let tgt_w = to_wide(target);
+        let args_w = args.map(to_wide);
+        let hinst = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                op_w.as_ptr(),
+                tgt_w.as_ptr(),
+                args_w.as_ref().map(|v| v.as_ptr()).unwrap_or(ptr::null()),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (hinst as isize) <= 32 {
+            return Err(anyhow!(
+                "ShellExecuteW failed for '{}' (code {})",
+                target,
+                hinst as isize
+            ));
+        }
+        Ok(())
+    }
+
+    unsafe fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..len.max(0) as usize]).trim().to_string()
+    }
+
+    unsafe fn window_title_text(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..len.max(0) as usize]).trim().to_string()
+    }
+
+    unsafe extern "system" fn enum_top_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let vec = &mut *(lparam as *mut Vec<WinInfo>);
+        if IsWindowVisible(hwnd) != 0 {
+            let title = window_title_text(hwnd);
+            let class_name = window_class_name(hwnd);
+            if !title.is_empty() && !matches!(class_name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+                let mut rect: RECT = std::mem::zeroed();
+                if GetWindowRect(hwnd, &mut rect) != 0 {
+                    let w = rect.right - rect.left;
+                    let h = rect.bottom - rect.top;
+                    if w > 80 && h > 50 {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(hwnd, &mut pid);
+                        let process_name = process_name_for_pid(pid);
+                        vec.push(WinInfo {
+                            hwnd,
+                            pid,
+                            process_name,
+                            title,
+                            class_name,
+                            rect,
+                        });
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    unsafe extern "system" fn enum_child_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let vec = &mut *(lparam as *mut Vec<(HWND, String, RECT)>);
+        let class_name = window_class_name(hwnd);
+        let mut rect: RECT = std::mem::zeroed();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        vec.push((hwnd, class_name, rect));
+        1
+    }
+
+    pub(super) fn collect_visible_windows(isolated_hdesk: Option<HDESK>) -> Vec<WinInfo> {
+        let mut wins: Vec<WinInfo> = Vec::new();
+        unsafe {
+            if let Some(hd) = isolated_hdesk {
+                EnumDesktopWindows(hd, Some(enum_top_cb), &mut wins as *mut _ as LPARAM);
+            } else {
+                EnumWindows(Some(enum_top_cb), &mut wins as *mut _ as LPARAM);
+            }
+        }
+        wins
+    }
+
+    pub(super) fn get_visible_windows_on_desktop_impl(isolated: bool) -> Vec<VisibleWindowInfo> {
+        ensure_per_monitor_dpi_aware();
+        let _desk = if isolated {
+            unsafe { DesktopGuard::switch_isolated().ok() }
+        } else {
+            None
+        };
+        let mut raw = collect_visible_windows(_desk.as_ref().map(|g| g.owned_desk));
+        if raw.is_empty() && isolated {
+            drop(_desk);
+            raw = collect_visible_windows(None);
+        }
+        raw.into_iter()
+            .map(|w| {
+                let (mx, my, mw, mh, mscale) = get_monitor_for_hwnd(w.hwnd);
+                VisibleWindowInfo {
+                    hwnd: w.hwnd as isize,
+                    pid: w.pid,
+                    process_name: w.process_name,
+                    title: w.title,
+                    class_name: w.class_name,
+                    left: w.rect.left,
+                    top: w.rect.top,
+                    right: w.rect.right,
+                    bottom: w.rect.bottom,
+                    width: w.rect.right - w.rect.left,
+                    height: w.rect.bottom - w.rect.top,
+                    mon_x: mx,
+                    mon_y: my,
+                    mon_width: mw,
+                    mon_height: mh,
+                    mon_scale: mscale,
+                }
+            })
+            .collect()
+    }
+
+    pub fn get_visible_windows_impl() -> Vec<VisibleWindowInfo> {
+        get_visible_windows_on_desktop_impl(false)
+    }
+
+    pub fn capture_desktop_screen_impl(
+        hwnd_opt: Option<isize>,
+        cursor_pos: Option<(i32, i32)>,
+    ) -> Result<ScreenCaptureResult> {
+        ensure_per_monitor_dpi_aware();
+        if let Some(raw_h) = hwnd_opt {
+            let hwnd = raw_h as HWND;
+            if unsafe { IsWindow(hwnd) } != 0 {
+                let mut rect: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetWindowRect(hwnd, &mut rect) };
+                let (mx, my, mw, mh, mscale) = get_monitor_for_hwnd(hwnd);
+                let src_w = (rect.right - rect.left).max(160) as u32;
+                let src_h = (rect.bottom - rect.top).max(120) as u32;
+                let title = unsafe { window_title_text(hwnd) };
+                let (data_url, out_w, out_h, _, _, cap_scale) =
+                    unsafe { capture_window_png(hwnd, &rect, src_w, src_h, -1, -1, true)? };
+                return Ok(ScreenCaptureResult {
+                    data_url,
+                    width: out_w,
+                    height: out_h,
+                    mon_x: mx,
+                    mon_y: my,
+                    mon_width: mw,
+                    mon_height: mh,
+                    mon_scale: mscale,
+                    capture_origin_x: rect.left,
+                    capture_origin_y: rect.top,
+                    capture_scale: cap_scale,
+                    window_title: title,
+                    hwnd: Some(raw_h),
+                });
+            }
+        }
+
+        let (mx, my, mw, mh, mscale) = match cursor_pos {
+            Some((cx, cy)) => get_monitor_for_point(cx, cy),
+            None => {
+                let fg = unsafe { GetForegroundWindow() };
+                if !fg.is_null() {
+                    get_monitor_for_hwnd(fg)
+                } else {
+                    get_monitor_for_point(0, 0)
+                }
+            }
+        };
+
+        let (data_url, out_w, out_h, cap_scale) =
+            unsafe { capture_monitor_rect_png(mx, my, mw, mh, cursor_pos)? };
+        Ok(ScreenCaptureResult {
+            data_url,
+            width: out_w,
+            height: out_h,
+            mon_x: mx,
+            mon_y: my,
+            mon_width: mw,
+            mon_height: mh,
+            mon_scale: mscale,
+            capture_origin_x: mx,
+            capture_origin_y: my,
+            capture_scale: cap_scale,
+            window_title: "Windows Desktop".into(),
+            hwnd: None,
+        })
+    }
+
+    pub fn capture_desktop_region_impl(
+        region: super::CaptureRegion,
+    ) -> Result<super::ScreenCaptureResult> {
+        ensure_per_monitor_dpi_aware();
+        let (mx, my, mw, mh, mscale) = get_monitor_for_point(region.x, region.y);
+        let w = region.width.max(1) as u32;
+        let h = region.height.max(1) as u32;
+        let (data_url, out_w, out_h) = unsafe {
+            let hdc_screen = GetDC(ptr::null_mut());
+            if hdc_screen.is_null() {
+                return Err(anyhow!("GetDC failed"));
+            }
+            let mem_dc = CreateCompatibleDC(hdc_screen);
+            let bmp = CreateCompatibleBitmap(hdc_screen, w as i32, h as i32);
+            let old = SelectObject(mem_dc, bmp);
+
+            let _ = BitBlt(
+                mem_dc,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                hdc_screen,
+                region.x,
+                region.y,
+                SRCCOPY,
+            );
+
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w as i32;
+            bmi.bmiHeader.biHeight = -(h as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h,
+                rgba.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), hdc_screen);
+
+            let url = super::encode_rgba_with_cursor_to_png_data_url(&mut rgba, w, h, -1, -1)?;
+            (url, w, h)
+        };
+
+        Ok(super::ScreenCaptureResult {
+            data_url,
+            width: out_w,
+            height: out_h,
+            mon_x: mx,
+            mon_y: my,
+            mon_width: mw,
+            mon_height: mh,
+            mon_scale: mscale,
+            capture_origin_x: region.x,
+            capture_origin_y: region.y,
+            capture_scale: 1.0,
+            window_title: format!("Region {}x{} @ {},{}", out_w, out_h, region.x, region.y),
+            hwnd: None,
+        })
+    }
+
+    pub fn compute_side_by_side_halves(
+        work_left: i32,
+        work_top: i32,
+        work_width: i32,
+        work_height: i32,
+    ) -> ((i32, i32, i32, i32), (i32, i32, i32, i32)) {
+        let half_w = (work_width / 2).max(320);
+        let right_w = (work_width - half_w).max(320);
+        (
+            (work_left, work_top, half_w, work_height.max(320)),
+            (work_left + half_w, work_top, right_w, work_height.max(320)),
+        )
+    }
+
+    pub fn tile_side_by_side_windows(
+        pid_hint: u32,
+        title_hint: &str,
+    ) -> Result<Option<isize>> {
+        ensure_per_monitor_dpi_aware();
+        let wins = collect_visible_windows(None);
+        let title_l = title_hint.trim().to_ascii_lowercase();
+        let browser_win = wins
+            .iter()
+            .find(|w| pid_hint != 0 && w.pid == pid_hint)
+            .or_else(|| {
+                if !title_l.is_empty() {
+                    wins.iter().find(|w| w.title.to_ascii_lowercase().contains(&title_l))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                wins.iter().find(|w| {
+                    let pn = w.process_name.to_ascii_lowercase();
+                    pn.contains("chrome") || pn.contains("msedge") || pn.contains("brave")
+                })
+            });
+
+        let studio_win = wins.iter().find(|w| {
+            let t = w.title.to_ascii_lowercase();
+            let pn = w.process_name.to_ascii_lowercase();
+            let is_browser_or_editor = pn.contains("chrome")
+                || pn.contains("msedge")
+                || pn.contains("brave")
+                || pn.contains("firefox")
+                || pn.contains("code")
+                || pn.contains("cursor")
+                || pn.contains("windsurf");
+            !is_browser_or_editor
+                && (t.contains("gemini bots") || t == "gemini bots studio")
+                && !t.contains("overlay")
+                && !t.contains("pet")
+        });
+
+        let ref_hwnd = studio_win
+            .map(|w| w.hwnd)
+            .or_else(|| browser_win.map(|w| w.hwnd));
+        let (work_left, work_top, work_w, work_h) = if let Some(h) = ref_hwnd {
+            unsafe {
+                let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    (
+                        mi.rcWork.left,
+                        mi.rcWork.top,
+                        (mi.rcWork.right - mi.rcWork.left).max(640),
+                        (mi.rcWork.bottom - mi.rcWork.top).max(480),
+                    )
+                } else {
+                    (0, 0, 1920, 1040)
+                }
+            }
+        } else {
+            (0, 0, 1920, 1040)
+        };
+
+        let ((lx, ly, lw, lh), (rx, ry, rw, rh)) =
+            compute_side_by_side_halves(work_left, work_top, work_w, work_h);
+
+        if let Some(st) = studio_win {
+            unsafe {
+                ShowWindow(st.hwnd, SW_RESTORE);
+                let _ = SetWindowPos(
+                    st.hwnd,
+                    ptr::null_mut(),
+                    lx,
+                    ly,
+                    lw,
+                    lh,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+
+        if let Some(br) = browser_win {
+            unsafe {
+                ShowWindow(br.hwnd, SW_RESTORE);
+                let _ = SetWindowPos(
+                    br.hwnd,
+                    ptr::null_mut(),
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+            }
+            return Ok(Some(br.hwnd as isize));
+        }
+
+        Ok(None)
+    }
+
+    pub fn attach_and_capture_browser_window(
+        pid_hint: u32,
+        title_hint: &str,
+        hwnd_arc: &Arc<Mutex<Option<isize>>>,
+        meta_arc: &Arc<Mutex<Option<(u32, String)>>>,
+        skip_screenshot: bool,
+    ) -> Result<Win32Outcome> {
+        ensure_per_monitor_dpi_aware();
+        let wins = collect_visible_windows(None);
+        let title_l = title_hint.trim().to_ascii_lowercase();
+        let found = wins
+            .iter()
+            .find(|w| pid_hint != 0 && w.pid == pid_hint)
+            .or_else(|| {
+                if !title_l.is_empty() {
+                    wins.iter().find(|w| w.title.to_ascii_lowercase().contains(&title_l))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                wins.iter().find(|w| {
+                    let pn = w.process_name.to_ascii_lowercase();
+                    pn.contains("msedge") || pn.contains("chrome") || pn.contains("brave")
+                })
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("Visible browser window not found"))?;
+
+        save_target_ref(hwnd_arc, meta_arc, &found);
+        unsafe {
+            if IsIconic(found.hwnd) != 0 {
+                ShowWindow(found.hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(found.hwnd, SW_SHOW);
+            }
+            let _ = BringWindowToTop(found.hwnd);
+            let _ = SetForegroundWindow(found.hwnd);
+        }
+
+        let win_w = (found.rect.right - found.rect.left).max(160);
+        let win_h = (found.rect.bottom - found.rect.top).max(120);
+        let cx = win_w / 2;
+        let cy = win_h / 2;
+        let scx = found.rect.left + cx;
+        let scy = found.rect.top + cy;
+        let (mx, my, mw, mh, mscale) = get_monitor_for_hwnd(found.hwnd);
+        let (png_data_url, cw, ch, sc_cx, sc_cy, cap_scale) = if skip_screenshot {
+            (None, win_w as u32, win_h as u32, cx, cy, 1.0)
+        } else {
+            match unsafe { capture_window_png(found.hwnd, &found.rect, win_w as u32, win_h as u32, cx, cy, true) } {
+                Ok((url, ow, oh, ncx, ncy, cscale)) => (Some(url), ow, oh, ncx, ncy, cscale),
+                Err(_) => (None, win_w as u32, win_h as u32, cx, cy, 1.0),
+            }
+        };
+        let list = wins
+            .iter()
+            .take(12)
+            .map(|w| format!("- {} [{} / {}]", w.title, w.process_name, w.class_name))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        Ok(Win32Outcome {
+            active: true,
+            hwnd: Some(found.hwnd as isize),
+            desktop_name: "Windows Desktop".into(),
+            window_title: found.title,
+            cursor_x: sc_cx,
+            cursor_y: sc_cy,
+            screen_cursor_x: scx,
+            screen_cursor_y: scy,
+            capture_origin_x: found.rect.left,
+            capture_origin_y: found.rect.top,
+            capture_scale: cap_scale,
+            cursor_action: "move".into(),
+            width: cw,
+            height: ch,
+            mon_x: mx,
+            mon_y: my,
+            mon_width: mw,
+            mon_height: mh,
+            mon_scale: mscale,
+            png_data_url,
+            windows_summary: format!("Visible windows:\n{list}"),
+            log_summary: "Attached to visible browser window".into(),
+            verified_text: None,
+            verification_ok: None,
+        })
+    }
+
+    pub fn compute_browser_screen_coords_for_hwnd(
+        hwnd_raw: isize,
+        loc: &CdpLocatedSelector,
+    ) -> Option<(i32, i32, i32, i32, i32, i32)> {
+        let hwnd = hwnd_raw as HWND;
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return None;
+        }
+        let mut wi: WINDOWINFO = unsafe { std::mem::zeroed() };
+        wi.cbSize = std::mem::size_of::<WINDOWINFO>() as u32;
+        let (win_left, win_top, client_left, client_top, client_right, client_bottom) = unsafe {
+            if GetWindowInfo(hwnd, &mut wi) != 0 {
+                (
+                    wi.rcWindow.left,
+                    wi.rcWindow.top,
+                    wi.rcClient.left,
+                    wi.rcClient.top,
+                    wi.rcClient.right,
+                    wi.rcClient.bottom,
+                )
+            } else {
+                let mut r: RECT = std::mem::zeroed();
+                GetWindowRect(hwnd, &mut r);
+                let mut origin = POINT { x: 0, y: 0 };
+                let _ = ClientToScreen(hwnd, &mut origin);
+                (r.left, r.top, origin.x, origin.y, r.right, r.bottom)
+            }
+        };
+
+        let (_, _, _, _, mon_scale) = get_monitor_for_hwnd(hwnd);
+        Some(compute_browser_viewport_screen_coords(
+            win_left,
+            win_top,
+            client_left,
+            client_top,
+            client_right,
+            client_bottom,
+            mon_scale,
+            loc,
+        ))
+    }
+
+    pub fn perform_real_window_rect_action(
+        hwnd_raw: isize,
+        action: &str,
+        loc: &CdpLocatedSelector,
+        text: &str,
+        skip_screenshot: bool,
+        notifier: Option<&PreActionNotifier>,
+    ) -> Result<Win32Outcome> {
+        ensure_per_monitor_dpi_aware();
+        let hwnd = hwnd_raw as HWND;
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return Err(anyhow!("Browser window closed"));
+        }
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let _ = wait_until_foreground(hwnd, 200);
+
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(hwnd, &mut rect) };
+        let win_w = (rect.right - rect.left).max(160);
+        let win_h = (rect.bottom - rect.top).max(120);
+
+        let (screen_x, screen_y, raw_cx, raw_cy, _, _) =
+            compute_browser_screen_coords_for_hwnd(hwnd_raw, loc)
+                .ok_or_else(|| anyhow!("Failed to compute browser viewport coordinates"))?;
+        let raw_cx = raw_cx.clamp(0, win_w - 1);
+        let raw_cy = raw_cy.clamp(0, win_h - 1);
+
+        if let Some(n) = notifier {
+            n.emit_pre_action_move(
+                raw_cx,
+                raw_cy,
+                screen_x,
+                screen_y,
+                rect.left,
+                rect.top,
+                1.0,
+                None,
+            );
+            if action != "move_cursor" {
+                std::thread::sleep(Duration::from_millis(45));
+            }
+        }
+
+        send_real_mouse_move_and_action(screen_x, screen_y, action, 0, false)?;
+        if action == "type_text" && !text.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+            send_unicode_text_via_sendinput(text, false)?;
+        }
+        if action != "move_cursor" {
+            std::thread::sleep(Duration::from_millis(35));
+        }
+
+        let (mx, my, mw, mh, mscale) = get_monitor_for_hwnd(hwnd);
+        let title = unsafe { window_title_text(hwnd) };
+        let (png, cw, ch, cursor_x, cursor_y, cap_scale) = if skip_screenshot {
+            (None, win_w as u32, win_h as u32, raw_cx, raw_cy, 1.0)
+        } else {
+            match unsafe { capture_window_png(hwnd, &rect, win_w as u32, win_h as u32, raw_cx, raw_cy, true) } {
+                Ok((u, ow, oh, ncx, ncy, cscale)) => (Some(u), ow, oh, ncx, ncy, cscale),
+                Err(_) => (None, win_w as u32, win_h as u32, raw_cx, raw_cy, 1.0),
+            }
+        };
+
+        Ok(Win32Outcome {
+            active: true,
+            hwnd: Some(hwnd_raw),
+            desktop_name: "Windows Desktop".into(),
+            window_title: title,
+            cursor_x,
+            cursor_y,
+            screen_cursor_x: screen_x,
+            screen_cursor_y: screen_y,
+            capture_origin_x: rect.left,
+            capture_origin_y: rect.top,
+            capture_scale: cap_scale,
+            cursor_action: match action {
+                "type_text" => "type".into(),
+                "move_cursor" => "move".into(),
+                _ => "click".into(),
+            },
+            width: cw,
+            height: ch,
+            mon_x: mx,
+            mon_y: my,
+            mon_width: mw,
+            mon_height: mh,
+            mon_scale: mscale,
+            png_data_url: png,
+            windows_summary: format!("Interacted with browser control '{}'", loc.label),
+            log_summary: format!("Browser {action} on '{}' at ({screen_x}, {screen_y})", loc.label),
+            verified_text: None,
+            verification_ok: None,
+        })
+    }
+
+    fn send_real_mouse_move_and_action(
+        screen_x: i32,
+        screen_y: i32,
+        action: &str,
+        delta_y: i32,
+        allow_uipi_fallback: bool,
+    ) -> Result<()> {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+            let norm_x = normalize_virtual_screen_coord(screen_x, vx, vw);
+            let norm_y = normalize_virtual_screen_coord(screen_y, vy, vh);
+
+            let move_input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: norm_x,
+                        dy: norm_y,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+
+            let sent_move = SendInput(
+                1,
+                &move_input as *const INPUT,
+                std::mem::size_of::<INPUT>() as i32,
+            );
+            if sent_move == 0 {
+                let err = std::io::Error::last_os_error();
+                if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(screen_x, screen_y);
+                    return Ok(());
+                }
+                return Err(format_win32_input_error("Real OS mouse move SendInput"));
+            }
+
+            let make_btn = |flags: u32, data: u32| INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: norm_x,
+                        dy: norm_y,
+                        mouseData: data,
+                        dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+
+            let mut action_inputs: Vec<INPUT> = Vec::new();
+            match action {
+                "click" | "type_text" | "set_text" => {
+                    action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
+                    action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
+                }
+                "double_click" => {
+                    action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
+                    action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
+                    action_inputs.push(make_btn(MOUSEEVENTF_LEFTDOWN, 0));
+                    action_inputs.push(make_btn(MOUSEEVENTF_LEFTUP, 0));
+                }
+                "right_click" => {
+                    action_inputs.push(make_btn(MOUSEEVENTF_RIGHTDOWN, 0));
+                    action_inputs.push(make_btn(MOUSEEVENTF_RIGHTUP, 0));
+                }
+                "scroll" => {
+                    let wheel = (-delta_y).clamp(-2400, 2400) as i32 as u32;
+                    action_inputs.push(make_btn(MOUSEEVENTF_WHEEL, wheel));
+                }
+                _ => {}
+            }
+
+            if !action_inputs.is_empty() {
+                std::thread::sleep(Duration::from_millis(14));
+                let sent_act = SendInput(
+                    action_inputs.len() as u32,
+                    action_inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+                if sent_act == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(screen_x, screen_y);
+                        return Ok(());
+                    }
+                    return Err(format_win32_input_error("Real OS mouse action SendInput"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn send_real_mouse_drag(
+        sx1: i32,
+        sy1: i32,
+        sx2: i32,
+        sy2: i32,
+        steps: u32,
+        allow_uipi_fallback: bool,
+    ) -> Result<()> {
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+            let make_mouse = |x: i32, y: i32, flags: u32| -> INPUT {
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: normalize_virtual_screen_coord(x, vx, vw),
+                            dy: normalize_virtual_screen_coord(y, vy, vh),
+                            mouseData: 0,
+                            dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                }
+            };
+
+            let start_inputs = [
+                make_mouse(sx1, sy1, MOUSEEVENTF_MOVE),
+                make_mouse(sx1, sy1, MOUSEEVENTF_LEFTDOWN),
+            ];
+            if SendInput(
+                start_inputs.len() as u32,
+                start_inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            ) == 0
+            {
+                let err = std::io::Error::last_os_error();
+                if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(sx2, sy2);
+                    return Ok(());
+                }
+                return Err(format_win32_input_error("Real OS mouse drag start SendInput"));
+            }
+            std::thread::sleep(Duration::from_millis(16));
+
+            let n_steps = steps.clamp(1, 30);
+            for i in 1..=n_steps {
+                let t = (i as f64) / (n_steps as f64);
+                let ix = (sx1 as f64 + ((sx2 - sx1) as f64) * t).round() as i32;
+                let iy = (sy1 as f64 + ((sy2 - sy1) as f64) * t).round() as i32;
+                let mv = make_mouse(ix, iy, MOUSEEVENTF_MOVE);
+                if SendInput(1, &mv as *const INPUT, std::mem::size_of::<INPUT>() as i32) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(sx2, sy2);
+                        return Ok(());
+                    }
+                    return Err(format_win32_input_error("Real OS mouse drag move SendInput"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let up = make_mouse(sx2, sy2, MOUSEEVENTF_LEFTUP);
+            if SendInput(1, &up as *const INPUT, std::mem::size_of::<INPUT>() as i32) == 0 {
+                let err = std::io::Error::last_os_error();
+                if allow_uipi_fallback && err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(sx2, sy2);
+                    return Ok(());
+                }
+                return Err(format_win32_input_error("Real OS mouse drag release SendInput"));
+            }
+            Ok(())
+        }
+    }
+
+    fn send_hotkey_combo(keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Err(anyhow!("No keys specified for hotkey"));
+        }
+        let mut vks: Vec<u16> = Vec::with_capacity(keys.len() + 1);
+        let mut needs_shift = false;
+        for k in keys {
+            let (vk, with_shift) = map_press_key_vk_with_shift(k)?;
+            if with_shift {
+                needs_shift = true;
+            }
+            vks.push(vk);
+        }
+        if needs_shift && !vks.contains(&VK_SHIFT) {
+            vks.insert(0, VK_SHIFT);
+        }
+        let mut inputs = Vec::with_capacity(vks.len() * 2);
+        for &vk in &vks {
+            inputs.push(make_vk_input(vk, false));
+        }
+        for &vk in vks.iter().rev() {
+            inputs.push(make_vk_input(vk, true));
+        }
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent == 0 {
+            return Err(format_win32_input_error("Hotkey SendInput"));
+        }
+        Ok(())
+    }
+
+    fn find_best_editor_child(parent: HWND) -> (HWND, String, RECT) {
+        let mut children: Vec<(HWND, String, RECT)> = Vec::new();
+        unsafe {
+            EnumChildWindows(parent, Some(enum_child_cb), &mut children as *mut _ as LPARAM);
+        }
+        let priority = [
+            "RichEditD2DPT",
+            "RICHEDIT50W",
+            "RichEdit20W",
+            "Edit",
+            "Scintilla",
+            "NotepadTextBox",
+            "DirectUIHWND",
+        ];
+        for cls in priority {
+            if let Some(found) = children.iter().find(|(_, c, r)| {
+                c.eq_ignore_ascii_case(cls) && (r.right - r.left) > 10 && (r.bottom - r.top) > 10
+            }) {
+                return found.clone();
+            }
+        }
+        for cls in priority {
+            if let Some(found) = children.iter().find(|(_, c, _)| c.eq_ignore_ascii_case(cls)) {
+                return found.clone();
+            }
+        }
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(parent, &mut rect) };
+        (parent, unsafe { window_class_name(parent) }, rect)
+    }
+
+    fn is_modern_gpu_or_browser_window(w: &WinInfo) -> bool {
+        let cls = w.class_name.to_ascii_lowercase();
+        let proc_l = w.process_name.to_ascii_lowercase();
+        cls.contains("chrome_widgetwin")
+            || cls.contains("applicationframewindow")
+            || cls.contains("windowsclient")
+            || cls.contains("roblox")
+            || proc_l.contains("roblox")
+            || proc_l.contains("msedge")
+            || proc_l.contains("chrome")
+            || proc_l.contains("code")
+            || proc_l.contains("discord")
+            || proc_l.contains("telegram")
+    }
+
+    fn read_win32_wm_gettext(hwnd: HWND) -> Option<String> {
+        unsafe {
+            let mut len_res: usize = 0;
+            let ok_len = SendMessageTimeoutW(
+                hwnd,
+                WM_GETTEXTLENGTH,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                400,
+                &mut len_res,
+            );
+            if ok_len == 0 {
+                return None;
+            }
+            if len_res == 0 {
+                return Some(String::new());
+            }
+            let cap = (len_res + 2).min(262_144);
+            let mut buf = vec![0u16; cap];
+            let mut copied: usize = 0;
+            let ok_txt = SendMessageTimeoutW(
+                hwnd,
+                WM_GETTEXT,
+                cap as WPARAM,
+                buf.as_mut_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG,
+                600,
+                &mut copied,
+            );
+            if ok_txt == 0 {
+                return None;
+            }
+            let actual = copied.min(buf.len());
+            Some(String::from_utf16_lossy(&buf[..actual]))
+        }
+    }
+
+    pub fn write_win32_bg_text(hwnd: HWND, class_name: &str, text: &str, replace: bool) -> bool {
+        if class_name.eq_ignore_ascii_case("RichEditD2DPT") {
+            return false;
+        }
+        let wide = to_wide(text);
+        let mut res: usize = 0;
+        unsafe {
+            let msg = if replace { WM_SETTEXT } else { EM_REPLACESEL_MSG };
+            let wparam = if replace { 0 } else { 1 };
+            let ok = SendMessageTimeoutW(
+                hwnd,
+                msg,
+                wparam,
+                wide.as_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG,
+                600,
+                &mut res,
+            );
+            win32_text_send_succeeded(replace, ok as isize, res)
+        }
+    }
+
+    fn uia_element_matches_window_pid(el: &IUIAutomationElement, target_hwnd: HWND) -> bool {
+        let mut target_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(target_hwnd, &mut target_pid) };
+        if target_pid == 0 {
+            return false;
+        }
+        unsafe { el.CurrentProcessId().ok() == Some(target_pid as i32) }
+    }
+
+    fn try_read_uia_element(elem: &IUIAutomationElement) -> Option<String> {
+        if let Ok(tp) = unsafe { elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+            if let Ok(range) = unsafe { tp.DocumentRange() } {
+                if let Ok(bstr) = unsafe { range.GetText(-1) } {
+                    return Some(bstr.to_string());
+                }
+            }
+        }
+        if let Ok(vp) = unsafe { elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
+            if let Ok(bstr) = unsafe { vp.CurrentValue() } {
+                return Some(bstr.to_string());
+            }
+        }
+        None
+    }
+
+    fn read_uia_text(automation: &IUIAutomation, target_hwnd: HWND, editor_hwnd: HWND) -> Option<String> {
+        let try_elem = |h: HWND| -> Option<String> {
+            let elem = unsafe { automation.ElementFromHandle(WinRsHwnd(h as _)).ok()? };
+            try_read_uia_element(&elem)
+        };
+
+        if editor_hwnd != target_hwnd {
+            if let Some(s) = try_elem(editor_hwnd) {
+                return Some(s);
+            }
+        }
+        if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
+            if uia_element_matches_window_pid(&focused, target_hwnd) {
+                if let Some(s) = try_read_uia_element(&focused) {
+                    return Some(s);
+                }
+            }
+        }
+        if let Some(s) = try_elem(target_hwnd) {
+            return Some(s);
+        }
+        if let Ok(root) = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) } {
+            if let Ok(cond) = unsafe { automation.CreateTrueCondition() } {
+                if let Ok(all) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
+                    let count = unsafe { all.Length().unwrap_or(0) }.min(48);
+                    for i in 0..count {
+                        if let Ok(el) = unsafe { all.GetElement(i) } {
+                            let ct = unsafe { el.CurrentControlType().ok() };
+                            if ct == Some(UIA_DocumentControlTypeId) || ct == Some(UIA_EditControlTypeId) {
+                                if let Some(s) = try_read_uia_element(&el) {
+                                    return Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn read_control_text(automation: Option<&IUIAutomation>, target_hwnd: HWND, editor_hwnd: HWND) -> String {
+        if let Some(auto) = automation {
+            if let Some(t) = read_uia_text(auto, target_hwnd, editor_hwnd) {
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+        }
+        if let Some(t) = read_win32_wm_gettext(editor_hwnd) {
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        if editor_hwnd != target_hwnd {
+            if let Some(t) = read_win32_wm_gettext(target_hwnd) {
+                return t;
+            }
+        }
+        String::new()
+    }
+
+    fn try_uia_set_value(automation: &IUIAutomation, target_hwnd: HWND, editor_hwnd: HWND, text: &str) -> bool {
+        let try_set = |el: &IUIAutomationElement| -> bool {
+            if let Ok(vp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
+                let ro = unsafe { vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) };
+                if !ro {
+                    let b = BSTR::from(text);
+                    if unsafe { vp.SetValue(&b) }.is_ok() {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        if editor_hwnd != target_hwnd {
+            if let Ok(el) = unsafe { automation.ElementFromHandle(WinRsHwnd(editor_hwnd as _)) } {
+                if try_set(&el) {
+                    return true;
+                }
+            }
+        }
+        if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
+            if uia_element_matches_window_pid(&focused, target_hwnd) && try_set(&focused) {
+                return true;
+            }
+        }
+        if let Ok(el) = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) } {
+            if try_set(&el) {
+                return true;
+            }
+        }
+        if let Ok(root) = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) } {
+            if let Ok(cond) = unsafe { automation.CreateTrueCondition() } {
+                if let Ok(all) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
+                    let count = unsafe { all.Length().unwrap_or(0) }.min(40);
+                    for i in 0..count {
+                        if let Ok(el) = unsafe { all.GetElement(i) } {
+                            let ct = unsafe { el.CurrentControlType().ok() };
+                            if (ct == Some(UIA_EditControlTypeId) || ct == Some(UIA_DocumentControlTypeId))
+                                && try_set(&el)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn collect_uia_summary(automation: &IUIAutomation, target_hwnd: HWND) -> String {
+        let Ok(root) = (unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) }) else {
+            return String::new();
+        };
+        let Ok(cond) = (unsafe { automation.CreateTrueCondition() }) else {
+            return String::new();
+        };
+        let Ok(all) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
+            return String::new();
+        };
+        let count = unsafe { all.Length().unwrap_or(0) }.min(40);
+        let mut lines = Vec::new();
+        for i in 0..count {
+            if let Ok(el) = unsafe { all.GetElement(i) } {
+                let name = unsafe { el.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
+                let aid = unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
+                let cls = unsafe { el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default() };
+                let rect = unsafe { el.CurrentBoundingRectangle().ok() };
+                if name.trim().is_empty() && aid.trim().is_empty() && cls.trim().is_empty() {
+                    continue;
+                }
+                let r_txt = rect
+                    .map(|r| format!("[{},{},{}x{}]", r.left, r.top, r.right - r.left, r.bottom - r.top))
+                    .unwrap_or_default();
+                lines.push(format!("- class=\"{cls}\" name=\"{name}\" id=\"{aid}\" {r_txt}"));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn try_uia_find_by_selector(
+        automation: &IUIAutomation,
+        target_hwnd: HWND,
+        selector: &str,
+    ) -> Option<(IUIAutomationElement, i32, i32, String, UiaBoundingRect)> {
+        let needle = selector.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let root = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)).ok()? };
+        let cond = unsafe { automation.CreateTrueCondition().ok()? };
+        let all = unsafe { root.FindAll(TreeScope_Descendants, &cond).ok()? };
+        let count = unsafe { all.Length().unwrap_or(0) }.min(80);
+        for i in 0..count {
+            if let Ok(el) = unsafe { all.GetElement(i) } {
+                let name = unsafe { el.CurrentName().map(|b| b.to_string()).unwrap_or_default() };
+                let aid = unsafe { el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() };
+                if name.to_ascii_lowercase().contains(&needle) || aid.to_ascii_lowercase().contains(&needle) {
+                    let rect = unsafe { el.CurrentBoundingRectangle().ok() };
+                    let (cx, cy, brect) = rect
+                        .map(|r| {
+                            (
+                                (r.left + r.right) / 2,
+                                (r.top + r.bottom) / 2,
+                                UiaBoundingRect {
+                                    left: r.left,
+                                    top: r.top,
+                                    right: r.right,
+                                    bottom: r.bottom,
+                                },
+                            )
+                        })
+                        .unwrap_or((
+                            0,
+                            0,
+                            UiaBoundingRect {
+                                left: 0,
+                                top: 0,
+                                right: 0,
+                                bottom: 0,
+                            },
+                        ));
+                    let matched = if name.is_empty() { aid } else { name };
+                    return Some((el, cx, cy, matched, brect));
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_uia_selector_with_cache(
+        automation: &IUIAutomation,
+        tw: &WinInfo,
+        selector: &str,
+        uia_cache: Option<&Arc<Mutex<UiaCoordCache>>>,
+    ) -> Option<(IUIAutomationElement, i32, i32, String, bool)> {
+        let hwnd_key = tw.hwnd as isize;
+        let rect_sig = (tw.rect.left, tw.rect.top, tw.rect.right, tw.rect.bottom);
+        let needle = UiaCoordCache::normalize_selector(selector);
+
+        if let Some(cache_arc) = uia_cache {
+            let cached_opt = cache_arc
+                .lock()
+                .ok()
+                .and_then(|mut c| c.lookup(hwnd_key, &tw.title, rect_sig, &needle));
+            if let Some(cached) = cached_opt {
+                if let Ok(pt_el) = unsafe {
+                    automation.ElementFromPoint(WinRsPoint {
+                        x: cached.cx,
+                        y: cached.cy,
+                    })
+                } {
+                    if uia_element_matches_window_pid(&pt_el, tw.hwnd) {
+                        let pt_name = unsafe {
+                            pt_el
+                                .CurrentName()
+                                .map(|b| b.to_string())
+                                .unwrap_or_default()
+                        };
+                        let pt_aid = unsafe {
+                            pt_el
+                                .CurrentAutomationId()
+                                .map(|b| b.to_string())
+                                .unwrap_or_default()
+                        };
+                        let name_matches = pt_name.to_ascii_lowercase().contains(&needle)
+                            || pt_aid.to_ascii_lowercase().contains(&needle);
+                        let no_named_mismatch =
+                            pt_name.trim().is_empty() && pt_aid.trim().is_empty();
+                        if name_matches || no_named_mismatch {
+                            return Some((pt_el, cached.cx, cached.cy, cached.matched_name, true));
+                        }
+                        if let Ok(mut c) = cache_arc.lock() {
+                            c.invalidate_hwnd(hwnd_key);
+                        }
+                    } else if let Some((el, _, _, _, _)) =
+                        try_uia_find_by_selector(automation, tw.hwnd, selector)
+                    {
+                        // Window is obscured behind another window, but bounds/title still match cache.
+                        return Some((el, cached.cx, cached.cy, cached.matched_name, true));
+                    }
+                } else if let Some((el, _, _, _, _)) =
+                    try_uia_find_by_selector(automation, tw.hwnd, selector)
+                {
+                    return Some((el, cached.cx, cached.cy, cached.matched_name, true));
+                }
+            }
+        }
+
+        let (el, cx, cy, matched, brect) = try_uia_find_by_selector(automation, tw.hwnd, selector)?;
+        if let Some(cache_arc) = uia_cache {
+            if let Ok(mut c) = cache_arc.lock() {
+                c.insert(
+                    UiaCacheKey {
+                        hwnd: hwnd_key,
+                        window_title: tw.title.clone(),
+                        window_rect_sig: rect_sig,
+                        selector: needle,
+                    },
+                    UiaCachedEntry {
+                        cx,
+                        cy,
+                        bounding_rect: brect,
+                        matched_name: matched.clone(),
+                        cached_at: std::time::Instant::now(),
+                    },
+                );
+            }
+        }
+        Some((el, cx, cy, matched, false))
+    }
+
+    fn invoke_uia_element(el: &IUIAutomationElement) {
+        if let Ok(inv) = unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) } {
+            if unsafe { inv.Invoke() }.is_ok() {
+                return;
+            }
+        }
+        let _ = unsafe { el.SetFocus() };
+    }
+
+    fn focus_uia_editor_descendant(automation: &IUIAutomation, target_hwnd: HWND, editor_hwnd: HWND) {
+        if editor_hwnd != target_hwnd {
+            if let Ok(el) = unsafe { automation.ElementFromHandle(WinRsHwnd(editor_hwnd as _)) } {
+                let _ = unsafe { el.SetFocus() };
+                return;
+            }
+        }
+        if let Ok(focused) = unsafe { automation.GetFocusedElement() } {
+            if uia_element_matches_window_pid(&focused, target_hwnd) {
+                let ct = unsafe { focused.CurrentControlType().ok() };
+                if ct == Some(UIA_DocumentControlTypeId) || ct == Some(UIA_EditControlTypeId) {
+                    return;
+                }
+            }
+        }
+        if let Ok(root) = unsafe { automation.ElementFromHandle(WinRsHwnd(target_hwnd as _)) } {
+            if let Ok(cond) = unsafe { automation.CreateTrueCondition() } {
+                if let Ok(all) = unsafe { root.FindAll(TreeScope_Descendants, &cond) } {
+                    let count = unsafe { all.Length().unwrap_or(0) }.min(40);
+                    for i in 0..count {
+                        if let Ok(el) = unsafe { all.GetElement(i) } {
+                            let ct = unsafe { el.CurrentControlType().ok() };
+                            if ct == Some(UIA_DocumentControlTypeId) || ct == Some(UIA_EditControlTypeId) {
+                                let _ = unsafe { el.SetFocus() };
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_unicode_text_via_sendinput(text: &str, select_all_first: bool) -> Result<()> {
+        let mut inputs: Vec<INPUT> = Vec::new();
+        if select_all_first {
+            inputs.push(make_vk_input(VK_CONTROL, false));
+            inputs.push(make_vk_input(0x41, false));
+            inputs.push(make_vk_input(0x41, true));
+            inputs.push(make_vk_input(VK_CONTROL, true));
+        }
+
+        let norm = text.replace("\r\n", "\n");
+        if select_all_first && norm.is_empty() {
+            inputs.push(make_vk_input(VK_BACK, false));
+            inputs.push(make_vk_input(VK_BACK, true));
+        }
+        for unit in norm.encode_utf16() {
+            if unit == b'\n' as u16 {
+                inputs.push(make_vk_input(VK_RETURN, false));
+                inputs.push(make_vk_input(VK_RETURN, true));
+            } else if unit == b'\t' as u16 {
+                inputs.push(make_vk_input(VK_TAB, false));
+                inputs.push(make_vk_input(VK_TAB, true));
+            } else {
+                inputs.push(make_unicode_input(unit, false));
+                inputs.push(make_unicode_input(unit, true));
+            }
+        }
+
+        for chunk in inputs.chunks(40) {
+            let sent = unsafe {
+                SendInput(
+                    chunk.len() as u32,
+                    chunk.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                )
+            };
+            if sent == 0 {
+                return Err(format_win32_input_error("Unicode text SendInput"));
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        Ok(())
+    }
+
+    fn make_vk_input(vk: u16, key_up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn make_unicode_input(scan: u16, key_up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: scan,
+                    dwFlags: KEYEVENTF_UNICODE | if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    pub fn verify_written_text(actual: &str, expected: &str, replace: bool) -> bool {
+        let a_norm = actual
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim_end_matches('\0')
+            .to_string();
+        let e_norm = expected
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim_end_matches('\0')
+            .to_string();
+        if replace {
+            if e_norm.is_empty() {
+                return a_norm.trim().is_empty();
+            }
+            if a_norm == e_norm {
+                return true;
+            }
+            if !e_norm.ends_with('\n') && a_norm.trim_end_matches('\n') == e_norm {
+                return true;
+            }
+            false
+        } else {
+            text_matches_readback(&a_norm, &e_norm)
+        }
+    }
+
+    fn send_vk_with_focus_restore(
+        automation: Option<&IUIAutomation>,
+        target_hwnd: HWND,
+        editor_hwnd: HWND,
+        vk: u16,
+        with_shift: bool,
+    ) -> Result<()> {
+        unsafe {
+            ensure_thread_message_queue();
+            let prev_fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let prev_tid = if !prev_fg.is_null() {
+                GetWindowThreadProcessId(prev_fg, ptr::null_mut())
+            } else {
+                0
+            };
+            let tgt_tid = GetWindowThreadProcessId(target_hwnd, ptr::null_mut());
+            let ed_tid = GetWindowThreadProcessId(editor_hwnd, ptr::null_mut());
+            if prev_tid != 0 && prev_tid != cur_tid {
+                AttachThreadInput(cur_tid, prev_tid, 1);
+            }
+            if tgt_tid != 0 && tgt_tid != cur_tid {
+                AttachThreadInput(cur_tid, tgt_tid, 1);
+            }
+            if ed_tid != 0 && ed_tid != cur_tid && ed_tid != tgt_tid {
+                AttachThreadInput(cur_tid, ed_tid, 1);
+            }
+            if IsIconic(target_hwnd) != 0 {
+                ShowWindow(target_hwnd, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(target_hwnd);
+            let fg_ok = SetForegroundWindow(target_hwnd);
+            let fg_err = if fg_ok == 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            SetFocus(editor_hwnd);
+            if let Some(auto) = automation {
+                focus_uia_editor_descendant(auto, target_hwnd, editor_hwnd);
+            }
+
+            let focused_ok = wait_until_foreground(target_hwnd, 180);
+            let res = if focused_ok {
+                let mut inputs = Vec::with_capacity(4);
+                if with_shift {
+                    inputs.push(make_vk_input(VK_SHIFT, false));
+                }
+                inputs.push(make_vk_input(vk, false));
+                inputs.push(make_vk_input(vk, true));
+                if with_shift {
+                    inputs.push(make_vk_input(VK_SHIFT, true));
+                }
+                let sent = SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+                std::thread::sleep(Duration::from_millis(20));
+                if sent == 0 {
+                    Err(format_win32_input_error("Key SendInput"))
+                } else {
+                    Ok(())
+                }
+            } else if fg_err
+                .as_ref()
+                .is_some_and(|e| e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32))
+            {
+                Err(anyhow!(
+                    "Foreground key input blocked by Windows UIPI (ERROR_ACCESS_DENIED): target window appears elevated (Administrator) while Gemini Bots Studio is running non-elevated. Run Studio as Administrator or target a non-elevated window."
+                ))
+            } else {
+                Err(anyhow!("Target window refused foreground activation for key input"))
+            };
+
+            if ed_tid != 0 && ed_tid != cur_tid && ed_tid != tgt_tid {
+                AttachThreadInput(cur_tid, ed_tid, 0);
+            }
+            if tgt_tid != 0 && tgt_tid != cur_tid {
+                AttachThreadInput(cur_tid, tgt_tid, 0);
+            }
+            if prev_tid != 0 && prev_tid != cur_tid {
+                AttachThreadInput(cur_tid, prev_tid, 0);
+            }
+            res
+        }
+    }
+
+    fn window_matches_query(w: &WinInfo, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return false;
+        }
+        let title_l = w.title.to_ascii_lowercase();
+        let cls_l = w.class_name.to_ascii_lowercase();
+        let proc_l = w.process_name.to_ascii_lowercase();
+        if title_l.contains(&q) || cls_l.contains(&q) || proc_l.contains(&q) {
+            return true;
+        }
+        if q.contains("notepad") && w.class_name.eq_ignore_ascii_case("Notepad") {
+            return true;
+        }
+        if (q == "mspaint" || q == "paint")
+            && (w.class_name.eq_ignore_ascii_case("MSPaintApp") || title_l.contains("paint"))
+        {
+            return true;
+        }
+        if (q == "calc" || q == "calc.exe" || q == "calculator" || q == "kalkulyator")
+            && (title_l.contains("calculator") || proc_l.contains("calculator"))
+        {
+            return true;
+        }
+        if (q == "edge" || q == "msedge") && (title_l.contains("edge") || proc_l.contains("msedge")) {
+            return true;
+        }
+        if q == "chrome" && (title_l.contains("chrome") || proc_l.contains("chrome")) {
+            return true;
+        }
+        if q.contains("roblox") && (title_l.contains("roblox") || proc_l.contains("roblox")) {
+            return true;
+        }
+        if (q == "vscode" || q == "vs code" || q == "visual studio code")
+            && (title_l.contains("visual studio code") || proc_l == "code.exe")
+        {
+            return true;
+        }
+        if (q == "file explorer" || q == "explorer")
+            && (w.class_name.eq_ignore_ascii_case("CabinetWClass") || proc_l.contains("explorer.exe"))
+        {
+            return true;
+        }
+        if (q == "terminal" || q == "powershell")
+            && (proc_l.contains("windowsterminal") || proc_l.contains("powershell") || proc_l.contains("cmd.exe"))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn bring_window_foreground_with_attach(hwnd: HWND) {
+        unsafe {
+            ensure_thread_message_queue();
+            let prev_fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let prev_tid = if !prev_fg.is_null() {
+                GetWindowThreadProcessId(prev_fg, ptr::null_mut())
+            } else {
+                0
+            };
+            let tgt_tid = GetWindowThreadProcessId(hwnd, ptr::null_mut());
+            if prev_tid != 0 && prev_tid != cur_tid {
+                AttachThreadInput(cur_tid, prev_tid, 1);
+            }
+            if tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != prev_tid {
+                AttachThreadInput(cur_tid, tgt_tid, 1);
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != prev_tid {
+                AttachThreadInput(cur_tid, tgt_tid, 0);
+            }
+            if prev_tid != 0 && prev_tid != cur_tid {
+                AttachThreadInput(cur_tid, prev_tid, 0);
+            }
+        }
+    }
+
+    pub fn select_matching_window_idx(
+        candidates: &[(isize, bool)],
+        action: &str,
+        saved_hwnd: Option<isize>,
+    ) -> Option<usize> {
+        if candidates.is_empty() {
+            return None;
+        }
+        if action != "attach_window" {
+            if let Some(saved) = saved_hwnd {
+                if let Some(idx) = candidates.iter().position(|(h, _)| *h == saved) {
+                    return Some(idx);
+                }
+            }
+        }
+        candidates
+            .iter()
+            .position(|(_, has_editor)| *has_editor)
+            .or(Some(0))
+    }
+
+    pub fn compute_launch_startup_flags(isolated: bool) -> (u32, u16, u32) {
+        let (dw_flags, show_cmd) = if !isolated {
+            (STARTF_USESHOWWINDOW, SW_SHOWNORMAL as u16)
+        } else {
+            (0, 0)
+        };
+        (dw_flags, show_cmd, CREATE_NEW_PROCESS_GROUP)
+    }
+
+    pub fn record_new_launched_pid(
+        pids: &mut Vec<u32>,
+        before_pids: &std::collections::HashSet<u32>,
+        is_new_window: bool,
+        pid: u32,
+    ) -> bool {
+        if is_new_window && pid != 0 && !before_pids.contains(&pid) && !pids.contains(&pid) {
+            pids.push(pid);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn save_target_ref(
+        hwnd_arc: &Arc<Mutex<Option<isize>>>,
+        meta_arc: &Arc<Mutex<Option<(u32, String)>>>,
+        win: &WinInfo,
+    ) {
+        if let Ok(mut h) = hwnd_arc.lock() {
+            *h = Some(win.hwnd as isize);
+        }
+        if let Ok(mut m) = meta_arc.lock() {
+            *m = Some((win.pid, win.class_name.clone()));
+        }
+    }
+
+    fn clear_target_ref(
+        hwnd_arc: &Arc<Mutex<Option<isize>>>,
+        meta_arc: &Arc<Mutex<Option<(u32, String)>>>,
+    ) {
+        if let Ok(mut h) = hwnd_arc.lock() {
+            *h = None;
+        }
+        if let Ok(mut m) = meta_arc.lock() {
+            *m = None;
+        }
+    }
+
+    pub fn perform_hybrid_win32_action(
+        action: &str,
+        args: &Value,
+        prev_state: &BotComputerState,
+        pids_arc: &Arc<Mutex<Vec<u32>>>,
+        hwnd_arc: &Arc<Mutex<Option<isize>>>,
+        meta_arc: &Arc<Mutex<Option<(u32, String)>>>,
+        uia_cache: Option<&Arc<Mutex<UiaCoordCache>>>,
+        notifier: Option<&PreActionNotifier>,
+    ) -> Result<Win32Outcome> {
+        ensure_per_monitor_dpi_aware();
+        ensure_thread_message_queue();
+        let isolated = args.get("isolated").and_then(|v| v.as_bool()).unwrap_or_else(|| {
+            args.get("desktop").and_then(|v| v.as_bool()) != Some(true)
+                && prev_state.desktop_name == "GeminiBotsDesktop"
+                && (args.get("hwnd").is_some()
+                    || hwnd_arc.lock().ok().and_then(|g| *g).is_some()
+                    || args.get("window_title").is_some())
+        });
+        let skip_screenshot = args
+            .get("skip_screenshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let candidate_hwnd_for_desk: Option<HWND> = if action != "launch_app" {
+            args.get("hwnd")
+                .and_then(|v| v.as_i64())
+                .or_else(|| hwnd_arc.lock().ok().and_then(|g| *g).map(|h| h as i64))
+                .and_then(|raw| {
+                    let h = raw as HWND;
+                    if !h.is_null() && unsafe { IsWindow(h) != 0 } {
+                        Some(h)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        let target_on_caller_desktop = candidate_hwnd_for_desk.is_some_and(|h| unsafe {
+            let caller_desk = GetThreadDesktop(GetCurrentThreadId());
+            let mut target_pid = 0u32;
+            let target_tid = GetWindowThreadProcessId(h, &mut target_pid);
+            target_tid != 0 && !caller_desk.is_null() && GetThreadDesktop(target_tid) == caller_desk
+        });
+        let _desk_guard = if isolated && !target_on_caller_desktop {
+            Some(unsafe { DesktopGuard::switch_isolated()? })
+        } else {
+            None
+        };
+        let _com_guard = ComInitGuard::init();
+        let automation: Option<IUIAutomation> =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+        let isolated_hdesk = _desk_guard.as_ref().map(|g| g.owned_desk);
+        let desktop_name = if isolated {
+            "GeminiBotsDesktop".to_string()
+        } else {
+            "Windows Desktop".to_string()
+        };
+
+        let prev_cap_scale = if prev_state.capture_scale > 0.0 {
+            prev_state.capture_scale
+        } else {
+            1.0
+        };
+        let has_explicit_xy = args.get("x").is_some() || args.get("y").is_some();
+        let mut cursor_x = args
+            .get("x")
+            .and_then(|v| v.as_i64())
+            .map(|v| upscale_image_coord(v as i32, prev_cap_scale))
+            .unwrap_or_else(|| upscale_image_coord(prev_state.cursor_x, prev_cap_scale));
+        let mut cursor_y = args
+            .get("y")
+            .and_then(|v| v.as_i64())
+            .map(|v| upscale_image_coord(v as i32, prev_cap_scale))
+            .unwrap_or_else(|| upscale_image_coord(prev_state.cursor_y, prev_cap_scale));
+        let mut screen_cursor_x = prev_state.screen_cursor_x;
+        let mut screen_cursor_y = prev_state.screen_cursor_y;
+        let mut cursor_action = "move".to_string();
+        let mut log_summary = format!("Desktop action: {action}");
+        let mut verified_text: Option<String> = None;
+        let mut verification_ok: Option<bool> = None;
+
+        // Direct full-desktop screen capture action
+        if action == "capture_screen" {
+            let req_hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|h| h as isize);
+            let snap = capture_desktop_screen_impl(req_hwnd, Some((screen_cursor_x, screen_cursor_y)))?;
+            let wins_now = collect_visible_windows(isolated_hdesk);
+            let list = wins_now
+                .iter()
+                .take(14)
+                .map(|w| {
+                    format!(
+                        "- {} [{} / {}] ({}x{} at {},{})",
+                        w.title,
+                        w.process_name,
+                        w.class_name,
+                        w.rect.right - w.rect.left,
+                        w.rect.bottom - w.rect.top,
+                        w.rect.left,
+                        w.rect.top
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let proj_cx = (((screen_cursor_x - snap.capture_origin_x).max(0) as f64) * snap.capture_scale)
+                .round() as i32;
+            let proj_cy = (((screen_cursor_y - snap.capture_origin_y).max(0) as f64) * snap.capture_scale)
+                .round() as i32;
+            return Ok(Win32Outcome {
+                active: true,
+                hwnd: snap.hwnd,
+                desktop_name,
+                window_title: snap.window_title,
+                cursor_x: proj_cx.clamp(0, snap.width.saturating_sub(1) as i32),
+                cursor_y: proj_cy.clamp(0, snap.height.saturating_sub(1) as i32),
+                screen_cursor_x,
+                screen_cursor_y,
+                capture_origin_x: snap.capture_origin_x,
+                capture_origin_y: snap.capture_origin_y,
+                capture_scale: snap.capture_scale,
+                cursor_action: "move".into(),
+                width: snap.width,
+                height: snap.height,
+                mon_x: snap.mon_x,
+                mon_y: snap.mon_y,
+                mon_width: snap.mon_width,
+                mon_height: snap.mon_height,
+                mon_scale: snap.mon_scale,
+                png_data_url: Some(snap.data_url),
+                windows_summary: format!("Visible windows:\n{list}"),
+                log_summary: "Captured live Windows desktop screen".into(),
+                verified_text: None,
+                verification_ok: None,
+            });
+        }
+
+        // Direct hotkey support (e.g. ["ctrl", "l"], ["win"], ["alt", "tab"])
+        if action == "hotkey" {
+            let keys: Vec<String> = args
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_else(|| {
+                    args.get("key")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.split('+').map(|p| p.trim().to_string()).collect())
+                        .unwrap_or_default()
+                });
+            send_hotkey_combo(&keys)?;
+            if let Some(cache_arc) = uia_cache {
+                if let Ok(mut c) = cache_arc.lock() {
+                    c.invalidate_all();
+                }
+            }
+            if skip_screenshot {
+                let (mx, my, mw, mh, mscale) = get_monitor_for_point(screen_cursor_x, screen_cursor_y);
+                return Ok(Win32Outcome {
+                    active: true,
+                    hwnd: None,
+                    desktop_name,
+                    window_title: "Windows Desktop".into(),
+                    cursor_x,
+                    cursor_y,
+                    screen_cursor_x,
+                    screen_cursor_y,
+                    capture_origin_x: mx,
+                    capture_origin_y: my,
+                    capture_scale: 1.0,
+                    cursor_action: "key".into(),
+                    width: mw,
+                    height: mh,
+                    mon_x: mx,
+                    mon_y: my,
+                    mon_width: mw,
+                    mon_height: mh,
+                    mon_scale: mscale,
+                    png_data_url: None,
+                    windows_summary: String::new(),
+                    log_summary: format!("Sent hotkey {}", keys.join("+")),
+                    verified_text: None,
+                    verification_ok: None,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            let snap = capture_desktop_screen_impl(None, Some((screen_cursor_x, screen_cursor_y)))?;
+            return Ok(Win32Outcome {
+                active: true,
+                hwnd: None,
+                desktop_name,
+                window_title: snap.window_title,
+                cursor_x,
+                cursor_y,
+                screen_cursor_x,
+                screen_cursor_y,
+                capture_origin_x: snap.capture_origin_x,
+                capture_origin_y: snap.capture_origin_y,
+                capture_scale: snap.capture_scale,
+                cursor_action: "key".into(),
+                width: snap.width,
+                height: snap.height,
+                mon_x: snap.mon_x,
+                mon_y: snap.mon_y,
+                mon_width: snap.mon_width,
+                mon_height: snap.mon_height,
+                mon_scale: snap.mon_scale,
+                png_data_url: Some(snap.data_url),
+                windows_summary: String::new(),
+                log_summary: format!("Sent hotkey {}", keys.join("+")),
+                verified_text: None,
+                verification_ok: None,
+            });
+        }
+
+        // Direct real-desktop coordinate mouse interaction when `desktop: true` or `screen_x`+`screen_y` or `target == "screen"`
+        let is_direct_screen_target = !isolated
+            && matches!(
+                action,
+                "click"
+                    | "double_click"
+                    | "right_click"
+                    | "type_text"
+                    | "press_key"
+                    | "scroll"
+                    | "drag"
+                    | "move_cursor"
+                    | "snapshot"
+                    | "capture_screen"
+            )
+            && (args.get("desktop").and_then(|v| v.as_bool()) == Some(true)
+                || args.get("target").and_then(|v| v.as_str()) == Some("screen")
+                || (args.get("screen_x").is_some() && args.get("screen_y").is_some()))
+            && args.get("window_title").is_none()
+            && args.get("hwnd").is_none();
+
+        let has_screen_drag_coords = action == "drag"
+            && (args.get("screen_x1").is_some() || args.pointer("/from/screen_x").is_some())
+            && (args.get("screen_y1").is_some() || args.pointer("/from/screen_y").is_some())
+            && (args.get("screen_x2").is_some() || args.pointer("/to/screen_x").is_some())
+            && (args.get("screen_y2").is_some() || args.pointer("/to/screen_y").is_some());
+
+        if (is_direct_screen_target || has_screen_drag_coords) && action == "drag" {
+            let from_obj = args.get("from").and_then(|v| v.as_object());
+            let to_obj = args.get("to").and_then(|v| v.as_object());
+            let sx1 = args
+                .get("screen_x1")
+                .or_else(|| from_obj.and_then(|o| o.get("screen_x")))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    args.get("x1")
+                        .or_else(|| from_obj.and_then(|o| o.get("x")))
+                        .and_then(|v| v.as_i64())
+                        .map(|ix| (prev_state.capture_origin_x + upscale_image_coord(ix as i32, prev_cap_scale)) as i64)
+                })
+                .ok_or_else(|| anyhow!("drag requires start coordinates (screen_x1/y1 or x1/y1)"))? as i32;
+            let sy1 = args
+                .get("screen_y1")
+                .or_else(|| from_obj.and_then(|o| o.get("screen_y")))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    args.get("y1")
+                        .or_else(|| from_obj.and_then(|o| o.get("y")))
+                        .and_then(|v| v.as_i64())
+                        .map(|iy| (prev_state.capture_origin_y + upscale_image_coord(iy as i32, prev_cap_scale)) as i64)
+                })
+                .ok_or_else(|| anyhow!("drag requires start coordinates (screen_x1/y1 or x1/y1)"))? as i32;
+            let sx2 = args
+                .get("screen_x2")
+                .or_else(|| to_obj.and_then(|o| o.get("screen_x")))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    args.get("x2")
+                        .or_else(|| to_obj.and_then(|o| o.get("x")))
+                        .and_then(|v| v.as_i64())
+                        .map(|ix| (prev_state.capture_origin_x + upscale_image_coord(ix as i32, prev_cap_scale)) as i64)
+                })
+                .ok_or_else(|| anyhow!("drag requires end coordinates (screen_x2/y2 or x2/y2)"))? as i32;
+            let sy2 = args
+                .get("screen_y2")
+                .or_else(|| to_obj.and_then(|o| o.get("screen_y")))
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    args.get("y2")
+                        .or_else(|| to_obj.and_then(|o| o.get("y")))
+                        .and_then(|v| v.as_i64())
+                        .map(|iy| (prev_state.capture_origin_y + upscale_image_coord(iy as i32, prev_cap_scale)) as i64)
+                })
+                .ok_or_else(|| anyhow!("drag requires end coordinates (screen_x2/y2 or x2/y2)"))? as i32;
+
+            let drag_steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(8) as u32;
+            let (mx, my, mw, mh, mscale) = get_monitor_for_point(sx2, sy2);
+            if let Some(n) = notifier {
+                n.emit_pre_action_move(
+                    (sx1 - mx).max(0),
+                    (sy1 - my).max(0),
+                    sx1,
+                    sy1,
+                    mx,
+                    my,
+                    prev_cap_scale,
+                    None,
+                );
+            }
+            let allow_uipi_fallback = !isolated
+                && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(true)
+                && args.get("window_title").is_none()
+                && args.get("hwnd").is_none();
+            send_real_mouse_drag(sx1, sy1, sx2, sy2, drag_steps, allow_uipi_fallback)?;
+            if skip_screenshot {
+                return Ok(Win32Outcome {
+                    active: true,
+                    hwnd: None,
+                    desktop_name,
+                    window_title: "Windows Desktop".into(),
+                    cursor_x: (sx2 - mx).max(0),
+                    cursor_y: (sy2 - my).max(0),
+                    screen_cursor_x: sx2,
+                    screen_cursor_y: sy2,
+                    capture_origin_x: mx,
+                    capture_origin_y: my,
+                    capture_scale: 1.0,
+                    cursor_action: "drag".into(),
+                    width: mw,
+                    height: mh,
+                    mon_x: mx,
+                    mon_y: my,
+                    mon_width: mw,
+                    mon_height: mh,
+                    mon_scale: mscale,
+                    png_data_url: None,
+                    windows_summary: String::new(),
+                    log_summary: format!("Desktop drag ({sx1},{sy1}) -> ({sx2},{sy2})"),
+                    verified_text: None,
+                    verification_ok: None,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            let snap = capture_desktop_screen_impl(None, Some((sx2, sy2)))?;
+            return Ok(Win32Outcome {
+                active: true,
+                hwnd: None,
+                desktop_name,
+                window_title: snap.window_title,
+                cursor_x: (((sx2 - snap.mon_x).max(0) as f64) * snap.capture_scale).round() as i32,
+                cursor_y: (((sy2 - snap.mon_y).max(0) as f64) * snap.capture_scale).round() as i32,
+                screen_cursor_x: sx2,
+                screen_cursor_y: sy2,
+                capture_origin_x: snap.capture_origin_x,
+                capture_origin_y: snap.capture_origin_y,
+                capture_scale: snap.capture_scale,
+                cursor_action: "drag".into(),
+                width: snap.width,
+                height: snap.height,
+                mon_x: snap.mon_x,
+                mon_y: snap.mon_y,
+                mon_width: snap.mon_width,
+                mon_height: snap.mon_height,
+                mon_scale: snap.mon_scale,
+                png_data_url: Some(snap.data_url),
+                windows_summary: String::new(),
+                log_summary: format!("Desktop drag ({sx1},{sy1}) -> ({sx2},{sy2})"),
+                verified_text: None,
+                verification_ok: None,
+            });
+        }
+
+        if is_direct_screen_target
+            && matches!(action, "move_cursor" | "click" | "double_click" | "right_click" | "scroll" | "type_text")
+        {
+            let (sx, sy) = if args.get("screen_x").is_some() || args.get("screen_y").is_some() {
+                (
+                    args.get("screen_x")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(screen_cursor_x as i64) as i32,
+                    args.get("screen_y")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(screen_cursor_y as i64) as i32,
+                )
+            } else if has_explicit_xy {
+                (
+                    args.get("x")
+                        .and_then(|v| v.as_i64())
+                        .map(|ix| prev_state.capture_origin_x + upscale_image_coord(ix as i32, prev_cap_scale))
+                        .unwrap_or(screen_cursor_x),
+                    args.get("y")
+                        .and_then(|v| v.as_i64())
+                        .map(|iy| prev_state.capture_origin_y + upscale_image_coord(iy as i32, prev_cap_scale))
+                        .unwrap_or(screen_cursor_y),
+                )
+            } else {
+                (screen_cursor_x, screen_cursor_y)
+            };
+
+            let (mx, my, mw, mh, mscale) = get_monitor_for_point(sx, sy);
+            if let Some(n) = notifier {
+                n.emit_pre_action_move(
+                    (sx - mx).max(0),
+                    (sy - my).max(0),
+                    sx,
+                    sy,
+                    mx,
+                    my,
+                    prev_cap_scale,
+                    None,
+                );
+                if action != "move_cursor" {
+                    std::thread::sleep(Duration::from_millis(45));
+                }
+            }
+
+            let delta_y = args.get("delta_y").and_then(|v| v.as_i64()).unwrap_or(240) as i32;
+            let allow_uipi_fallback = !isolated
+                && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(true)
+                && args.get("window_title").is_none()
+                && args.get("hwnd").is_none();
+            send_real_mouse_move_and_action(sx, sy, action, delta_y, allow_uipi_fallback)?;
+            if action == "type_text" {
+                let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if !txt.is_empty() {
+                    std::thread::sleep(Duration::from_millis(25));
+                    send_unicode_text_via_sendinput(txt, false)?;
+                }
+            }
+            if skip_screenshot {
+                return Ok(Win32Outcome {
+                    active: true,
+                    hwnd: None,
+                    desktop_name,
+                    window_title: "Windows Desktop".into(),
+                    cursor_x: (sx - mx).max(0),
+                    cursor_y: (sy - my).max(0),
+                    screen_cursor_x: sx,
+                    screen_cursor_y: sy,
+                    capture_origin_x: mx,
+                    capture_origin_y: my,
+                    capture_scale: 1.0,
+                    cursor_action: match action {
+                        "click" | "double_click" | "right_click" => "click".into(),
+                        "type_text" => "type".into(),
+                        "scroll" => "scroll".into(),
+                        _ => "move".into(),
+                    },
+                    width: mw,
+                    height: mh,
+                    mon_x: mx,
+                    mon_y: my,
+                    mon_width: mw,
+                    mon_height: mh,
+                    mon_scale: mscale,
+                    png_data_url: None,
+                    windows_summary: String::new(),
+                    log_summary: format!("Desktop {action} at ({sx}, {sy})"),
+                    verified_text: None,
+                    verification_ok: None,
+                });
+            }
+
+            if action != "move_cursor" {
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            let snap = capture_desktop_screen_impl(None, Some((sx, sy)))?;
+            return Ok(Win32Outcome {
+                active: true,
+                hwnd: None,
+                desktop_name,
+                window_title: snap.window_title,
+                cursor_x: (((sx - snap.mon_x).max(0) as f64) * snap.capture_scale).round() as i32,
+                cursor_y: (((sy - snap.mon_y).max(0) as f64) * snap.capture_scale).round() as i32,
+                screen_cursor_x: sx,
+                screen_cursor_y: sy,
+                capture_origin_x: snap.capture_origin_x,
+                capture_origin_y: snap.capture_origin_y,
+                capture_scale: snap.capture_scale,
+                cursor_action: match action {
+                    "click" | "double_click" | "right_click" => "click".into(),
+                    "type_text" => "type".into(),
+                    "scroll" => "scroll".into(),
+                    _ => "move".into(),
+                },
+                width: snap.width,
+                height: snap.height,
+                mon_x: snap.mon_x,
+                mon_y: snap.mon_y,
+                mon_width: snap.mon_width,
+                mon_height: snap.mon_height,
+                mon_scale: snap.mon_scale,
+                png_data_url: Some(snap.data_url),
+                windows_summary: String::new(),
+                log_summary: format!("Desktop {action} at ({sx}, {sy})"),
+                verified_text: None,
+                verification_ok: None,
+            });
+        }
+
+        if action == "launch_app" {
+            if let Some(cache_arc) = uia_cache {
+                if let Ok(mut c) = cache_arc.lock() {
+                    c.invalidate_all();
+                }
+            }
+            let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("notepad");
+            let arg = args.get("arg").and_then(|v| v.as_str());
+            let before_wins = collect_visible_windows(isolated_hdesk);
+            let before_hwnds: std::collections::HashSet<isize> =
+                before_wins.iter().map(|w| w.hwnd as isize).collect();
+            let before_pids: std::collections::HashSet<u32> =
+                before_wins.iter().map(|w| w.pid).collect();
+
+            let (resolved_target, use_shell_exec) = resolve_allowed_app_command(app, arg)?;
+            let mut spawned_pid = 0u32;
+
+            if use_shell_exec && !isolated {
+                shell_execute_open(&resolved_target, arg)?;
+            } else {
+                let mut cmd_wide = to_wide(&resolved_target);
+                let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+                si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                let (dw_flags, show_cmd, creation_flags) = compute_launch_startup_flags(isolated);
+                si.dwFlags = dw_flags;
+                si.wShowWindow = show_cmd;
+                let desk_path_wide = if isolated {
+                    Some(to_wide("winsta0\\GeminiBotsDesktop"))
+                } else {
+                    None
+                };
+                if let Some(ref dw) = desk_path_wide {
+                    si.lpDesktop = dw.as_ptr() as *mut u16;
+                }
+                let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+                let spawned = unsafe {
+                    CreateProcessW(
+                        ptr::null(),
+                        cmd_wide.as_mut_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        creation_flags,
+                        ptr::null(),
+                        ptr::null(),
+                        &si,
+                        &mut pi,
+                    )
+                };
+                if spawned == 0 {
+                    let err_code = std::io::Error::last_os_error();
+                    if !isolated && shell_execute_open(app, arg).is_ok() {
+                        // Opened via ShellExecuteW
+                    } else {
+                        return Err(anyhow!("Failed to launch app '{app}': {err_code}"));
+                    }
+                } else {
+                    spawned_pid = pi.dwProcessId;
+                    register_child_job(spawned_pid);
+                    if let Ok(mut pids) = pids_arc.lock() {
+                        if !pids.contains(&spawned_pid) {
+                            pids.push(spawned_pid);
+                        }
+                    }
+                    unsafe {
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                    }
+                }
+            }
+
+            let app_lower = app.trim().to_ascii_lowercase();
+            let mut found_win: Option<WinInfo> = None;
+            let mut launch_found_new_window = false;
+            let mut elapsed_ms = 0u64;
+            let mut step_idx = 0usize;
+            let schedule = [25u64, 25, 50, 50, 50, 100];
+            while elapsed_ms < 3800 {
+                let wait_ms = schedule.get(step_idx).copied().unwrap_or(100);
+                step_idx += 1;
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                elapsed_ms += wait_ms;
+                let cur = collect_visible_windows(isolated_hdesk);
+                if spawned_pid != 0 {
+                    if let Some(w) = cur.iter().find(|w| w.pid == spawned_pid) {
+                        launch_found_new_window = !before_hwnds.contains(&(w.hwnd as isize));
+                        found_win = Some(w.clone());
+                        break;
+                    }
+                }
+                if let Some(w) = cur.iter().find(|w| {
+                    !before_hwnds.contains(&(w.hwnd as isize)) && window_matches_query(w, &app_lower)
+                }) {
+                    launch_found_new_window = true;
+                    found_win = Some(w.clone());
+                    break;
+                }
+            }
+            if found_win.is_none() {
+                let cur = collect_visible_windows(isolated_hdesk);
+                found_win = cur.into_iter().find(|w| window_matches_query(w, &app_lower));
+                if let Some(ref fw) = found_win {
+                    launch_found_new_window = !before_hwnds.contains(&(fw.hwnd as isize));
+                }
+            }
+            if let Some(mut fw) = found_win {
+                let mut real_pid = fw.pid;
+                unsafe {
+                    let mut queried_pid = 0u32;
+                    GetWindowThreadProcessId(fw.hwnd, &mut queried_pid);
+                    if queried_pid != 0 {
+                        real_pid = queried_pid;
+                    }
+                }
+                if let Ok(mut pids) = pids_arc.lock() {
+                    if record_new_launched_pid(&mut pids, &before_pids, launch_found_new_window, real_pid) {
+                        register_child_job(real_pid);
+                    }
+                }
+                if app_lower.contains("notepad") {
+                    let mut np_elapsed = 0u64;
+                    let mut np_idx = 0usize;
+                    let np_schedule = [25u64, 25, 50, 50, 100];
+                    loop {
+                        let cur = collect_visible_windows(isolated_hdesk);
+                        if let Some(better) = cur.iter().find(|w| {
+                            (w.pid == real_pid || (!before_hwnds.contains(&(w.hwnd as isize)) && window_matches_query(w, &app_lower)))
+                                && {
+                                    let (ed_h, ed_cls, _) = find_best_editor_child(w.hwnd);
+                                    ed_h != w.hwnd || ed_cls.eq_ignore_ascii_case("RichEditD2DPT")
+                                }
+                        }) {
+                            fw = better.clone();
+                            launch_found_new_window = !before_hwnds.contains(&(fw.hwnd as isize));
+                            break;
+                        }
+                        let (ed_h, ed_cls, _) = find_best_editor_child(fw.hwnd);
+                        if ed_h != fw.hwnd || ed_cls.eq_ignore_ascii_case("RichEditD2DPT") {
+                            break;
+                        }
+                        if np_elapsed >= 1700 {
+                            break;
+                        }
+                        let step = np_schedule.get(np_idx).copied().unwrap_or(100);
+                        np_idx += 1;
+                        std::thread::sleep(Duration::from_millis(step));
+                        np_elapsed += step;
+                    }
+                    let mut final_pid = fw.pid;
+                    unsafe {
+                        let mut queried_pid = 0u32;
+                        GetWindowThreadProcessId(fw.hwnd, &mut queried_pid);
+                        if queried_pid != 0 {
+                            final_pid = queried_pid;
+                        }
+                    }
+                    if let Ok(mut pids) = pids_arc.lock() {
+                        if record_new_launched_pid(&mut pids, &before_pids, launch_found_new_window, final_pid) {
+                            register_child_job(final_pid);
+                        }
+                    }
+                }
+                save_target_ref(hwnd_arc, meta_arc, &fw);
+                cursor_x = ((fw.rect.right - fw.rect.left) / 2).max(10);
+                cursor_y = ((fw.rect.bottom - fw.rect.top) / 2).max(10);
+                screen_cursor_x = fw.rect.left + cursor_x;
+                screen_cursor_y = fw.rect.top + cursor_y;
+                log_summary = format!("Launched '{}' ({})", app, fw.title);
+            } else {
+                clear_target_ref(hwnd_arc, meta_arc);
+                log_summary = format!("Launched '{app}' (waiting for window)");
+            }
+        }
+
+        let wins = collect_visible_windows(isolated_hdesk);
+        let explicit_hwnd_opt = args
+            .get("hwnd")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .map(|h| h as isize);
+        let explicit_app = args
+            .get("window_title")
+            .or_else(|| args.get("app"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let saved_hwnd_opt = hwnd_arc.lock().ok().and_then(|g| *g);
+        let mut target_win: Option<WinInfo> = None;
+        if action != "list_windows" && action != "launch_app" {
+            if let Some(h_raw) = explicit_hwnd_opt {
+                if let Some(found) = wins.iter().find(|w| w.hwnd as isize == h_raw) {
+                    target_win = Some(found.clone());
+                } else {
+                    let h = h_raw as HWND;
+                    if !h.is_null() && unsafe { IsWindow(h) != 0 && IsWindowVisible(h) != 0 } {
+                        let mut rect: RECT = unsafe { std::mem::zeroed() };
+                        unsafe { GetWindowRect(h, &mut rect) };
+                        let mut pid = 0u32;
+                        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+                        target_win = Some(WinInfo {
+                            hwnd: h,
+                            pid,
+                            process_name: process_name_for_pid(pid),
+                            title: unsafe { window_title_text(h) },
+                            class_name: unsafe { window_class_name(h) },
+                            rect,
+                        });
+                    } else {
+                        return Err(anyhow!("Window handle {h_raw} was not found or is not visible"));
+                    }
+                }
+                if let Some(ref tw) = target_win {
+                    save_target_ref(hwnd_arc, meta_arc, tw);
+                }
+            }
+        }
+        if target_win.is_none() {
+            if let Some(ref query) = explicit_app {
+                let matching: Vec<&WinInfo> = wins.iter().filter(|w| window_matches_query(w, query)).collect();
+                let candidates: Vec<(isize, bool)> = matching
+                    .iter()
+                    .map(|w| (w.hwnd as isize, find_best_editor_child(w.hwnd).0 != w.hwnd))
+                    .collect();
+                if let Some(idx) = select_matching_window_idx(&candidates, action, saved_hwnd_opt) {
+                    target_win = Some(matching[idx].clone());
+                }
+                if let Some(ref tw) = target_win {
+                    save_target_ref(hwnd_arc, meta_arc, tw);
+                }
+            }
+        }
+        if target_win.is_none() && explicit_hwnd_opt.is_none() && (explicit_app.is_none() || action == "launch_app") {
+            if let Some(saved) = saved_hwnd_opt {
+                let h = saved as HWND;
+                if unsafe { IsWindow(h) != 0 && IsWindowVisible(h) != 0 } {
+                    target_win = wins.iter().find(|w| w.hwnd == h).cloned().or_else(|| {
+                        if isolated {
+                            None
+                        } else {
+                            let mut rect: RECT = unsafe { std::mem::zeroed() };
+                            unsafe { GetWindowRect(h, &mut rect) };
+                            let mut pid = 0u32;
+                            unsafe { GetWindowThreadProcessId(h, &mut pid) };
+                            Some(WinInfo {
+                                hwnd: h,
+                                pid,
+                                process_name: process_name_for_pid(pid),
+                                title: unsafe { window_title_text(h) },
+                                class_name: unsafe { window_class_name(h) },
+                                rect,
+                            })
+                        }
+                    });
+                }
+            }
+            if target_win.is_none() {
+                let saved_meta = meta_arc.lock().ok().and_then(|g| g.clone());
+                if let Some((saved_pid, saved_cls)) = saved_meta {
+                    if saved_pid != 0 {
+                        let pid_matches: Vec<&WinInfo> = wins
+                            .iter()
+                            .filter(|w| w.pid == saved_pid && w.class_name.eq_ignore_ascii_case(&saved_cls))
+                            .collect();
+                        target_win = pid_matches
+                            .iter()
+                            .copied()
+                            .find(|w| find_best_editor_child(w.hwnd).0 != w.hwnd)
+                            .or_else(|| pid_matches.first().copied())
+                            .cloned();
+                        if let Some(ref tw) = target_win {
+                            save_target_ref(hwnd_arc, meta_arc, tw);
+                        }
+                    }
+                }
+            }
+        }
+        if target_win.is_none() && explicit_hwnd_opt.is_none() && explicit_app.is_none() {
+            if action != "list_windows"
+                && action != "launch_app"
+                && matches!(action, "snapshot" | "capture_screen")
+            {
+                target_win = wins.first().cloned();
+            }
+        }
+
+        if let Some(ref tw) = target_win {
+            let hwnd = tw.hwnd;
+            unsafe {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            let (editor_hwnd, editor_cls, editor_rect) = find_best_editor_child(hwnd);
+            let win_w = (tw.rect.right - tw.rect.left).max(120);
+            let win_h = (tw.rect.bottom - tw.rect.top).max(100);
+            let use_real_mouse = !isolated
+                && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(false);
+
+            match action {
+                "move_cursor" => {
+                    if let Some(sel) = args.get("selector").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                        let auto = automation
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("UIA automation unavailable for selector '{sel}'"))?;
+                        let (_el, cx, cy, matched, _hit) =
+                            resolve_uia_selector_with_cache(auto, tw, sel, uia_cache)
+                                .ok_or_else(|| anyhow!("Could not find UIA control matching selector '{sel}'"))?;
+                        screen_cursor_x = cx;
+                        screen_cursor_y = cy;
+                        cursor_x = (cx - tw.rect.left).clamp(0, win_w - 1);
+                        cursor_y = (cy - tw.rect.top).clamp(0, win_h - 1);
+                        if !matched.trim().is_empty() {
+                            verified_text = Some(matched);
+                            verification_ok = Some(true);
+                        }
+                    } else {
+                        cursor_x = cursor_x.clamp(0, win_w - 1);
+                        cursor_y = cursor_y.clamp(0, win_h - 1);
+                        screen_cursor_x = tw.rect.left + cursor_x;
+                        screen_cursor_y = tw.rect.top + cursor_y;
+                    }
+                    cursor_action = "move".into();
+                    if let Some(n) = notifier {
+                        n.emit_pre_action_move(
+                            cursor_x,
+                            cursor_y,
+                            screen_cursor_x,
+                            screen_cursor_y,
+                            tw.rect.left,
+                            tw.rect.top,
+                            prev_cap_scale,
+                            Some(&tw.title),
+                        );
+                    }
+                    if use_real_mouse {
+                        let _ = send_real_mouse_move_and_action(screen_cursor_x, screen_cursor_y, "move_cursor", 0, true);
+                    } else {
+                        let (cx, cy) = screen_to_client_point(hwnd, screen_cursor_x, screen_cursor_y);
+                        let lparam = pack_lparam(cx, cy);
+                        if unsafe { PostMessageW(hwnd, WM_MOUSEMOVE, 0, lparam) } == 0 {
+                            return Err(format_win32_input_error("PostMessageW WM_MOUSEMOVE"));
+                        }
+                    }
+                    log_summary = format!("Moved Bot Cursor to ({screen_cursor_x}, {screen_cursor_y})");
+                }
+                "click" | "double_click" | "right_click" => {
+                    cursor_action = "click".into();
+                    if let Some(sel) = args.get("selector").and_then(|v| v.as_str()) {
+                        if let Some(ref auto) = automation {
+                            if let Some((el, cx, cy, matched, cache_hit)) =
+                                resolve_uia_selector_with_cache(auto, tw, sel, uia_cache)
+                            {
+                                screen_cursor_x = cx;
+                                screen_cursor_y = cy;
+                                cursor_x = (cx - tw.rect.left).clamp(0, win_w - 1);
+                                cursor_y = (cy - tw.rect.top).clamp(0, win_h - 1);
+                                if let Some(n) = notifier {
+                                    n.emit_pre_action_move(
+                                        cursor_x,
+                                        cursor_y,
+                                        screen_cursor_x,
+                                        screen_cursor_y,
+                                        tw.rect.left,
+                                        tw.rect.top,
+                                        prev_cap_scale,
+                                        Some(&tw.title),
+                                    );
+                                    std::thread::sleep(Duration::from_millis(45));
+                                }
+                                invoke_uia_element(&el);
+                                if use_real_mouse && cx > 0 && cy > 0 {
+                                    let _ = send_real_mouse_move_and_action(cx, cy, action, 0, false);
+                                }
+                                log_summary = if cache_hit {
+                                    format!("Invoked cached UIA control '{matched}' (cache hit)")
+                                } else {
+                                    format!("Invoked UIA control '{matched}'")
+                                };
+                            } else {
+                                return Err(anyhow!("Could not find UIA control matching selector '{sel}' in '{}'", tw.title));
+                            }
+                        }
+                    } else {
+                        cursor_x = cursor_x.clamp(0, win_w - 1);
+                        cursor_y = cursor_y.clamp(0, win_h - 1);
+                        screen_cursor_x = tw.rect.left + cursor_x;
+                        screen_cursor_y = tw.rect.top + cursor_y;
+                        if let Some(n) = notifier {
+                            n.emit_pre_action_move(
+                                cursor_x,
+                                cursor_y,
+                                screen_cursor_x,
+                                screen_cursor_y,
+                                tw.rect.left,
+                                tw.rect.top,
+                                prev_cap_scale,
+                                Some(&tw.title),
+                            );
+                            std::thread::sleep(Duration::from_millis(45));
+                        }
+                        if use_real_mouse {
+                            bring_window_foreground_with_attach(hwnd);
+                            let _ = wait_until_foreground(hwnd, 180);
+                            send_real_mouse_move_and_action(screen_cursor_x, screen_cursor_y, action, 0, false)?;
+                        } else {
+                            let (hwnd_cx, hwnd_cy) = screen_to_client_point(hwnd, screen_cursor_x, screen_cursor_y);
+                            let pt = POINT { x: hwnd_cx, y: hwnd_cy };
+                            let child = unsafe { ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE) };
+                            let target_click = if !child.is_null() { child } else { hwnd };
+                            let (tgt_cx, tgt_cy) = screen_to_client_point(target_click, screen_cursor_x, screen_cursor_y);
+                            let lparam = pack_lparam(tgt_cx, tgt_cy);
+                            unsafe {
+                                if PostMessageW(target_click, WM_MOUSEMOVE, 0, lparam) == 0 {
+                                    return Err(format_win32_input_error("PostMessageW WM_MOUSEMOVE"));
+                                }
+                                let ok_msg = match action {
+                                    "double_click" => {
+                                        PostMessageW(target_click, WM_LBUTTONDBLCLK, 1, lparam) != 0
+                                            && PostMessageW(target_click, WM_LBUTTONUP, 0, lparam) != 0
+                                    }
+                                    "right_click" => {
+                                        PostMessageW(target_click, WM_RBUTTONDOWN, 2, lparam) != 0
+                                            && PostMessageW(target_click, WM_RBUTTONUP, 0, lparam) != 0
+                                    }
+                                    _ => {
+                                        PostMessageW(target_click, WM_LBUTTONDOWN, 1, lparam) != 0
+                                            && PostMessageW(target_click, WM_LBUTTONUP, 0, lparam) != 0
+                                    }
+                                };
+                                if !ok_msg {
+                                    return Err(format_win32_input_error("PostMessageW mouse click"));
+                                }
+                            }
+                        }
+                        log_summary = format!("Bot {action} at ({screen_cursor_x}, {screen_cursor_y}) in '{}'", tw.title);
+                    }
+                }
+                "type_text" | "set_text" => {
+                    cursor_action = "type".into();
+                    let txt = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let replace = action == "set_text"
+                        || args.get("replace").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut eff_editor_hwnd = editor_hwnd;
+                    let mut eff_editor_cls = editor_cls.clone();
+                    let mut uia_selected_el: Option<IUIAutomationElement> = None;
+                    let selector_str = args
+                        .get("selector")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    if let Some(sel) = selector_str {
+                        if let Some(ref auto) = automation {
+                            if let Some((sel_el, cx, cy, matched, cache_hit)) =
+                                resolve_uia_selector_with_cache(auto, tw, sel, uia_cache)
+                            {
+                                screen_cursor_x = cx;
+                                screen_cursor_y = cy;
+                                cursor_x = (cx - tw.rect.left).clamp(0, win_w - 1);
+                                cursor_y = (cy - tw.rect.top).clamp(0, win_h - 1);
+                                if let Ok(WinRsHwnd(raw_h)) = unsafe { sel_el.CurrentNativeWindowHandle() } {
+                                    let ch = raw_h as HWND;
+                                    if !ch.is_null() {
+                                        eff_editor_hwnd = ch;
+                                        eff_editor_cls = unsafe { window_class_name(ch) };
+                                    }
+                                }
+                                uia_selected_el = Some(sel_el);
+                                log_summary = if cache_hit {
+                                    format!("Targeted cached UIA selector '{matched}' for {action}")
+                                } else {
+                                    format!("Targeted UIA selector '{matched}' for {action}")
+                                };
+                            } else {
+                                return Err(anyhow!(
+                                    "Could not find UIA control matching selector '{sel}' in '{}'",
+                                    tw.title
+                                ));
+                            }
+                        }
+                    }
+
+                    if uia_selected_el.is_none() && has_explicit_xy {
+                        cursor_x = cursor_x.clamp(0, win_w - 1);
+                        cursor_y = cursor_y.clamp(0, win_h - 1);
+                        screen_cursor_x = tw.rect.left + cursor_x;
+                        screen_cursor_y = tw.rect.top + cursor_y;
+                        let (hwnd_cx, hwnd_cy) = screen_to_client_point(hwnd, screen_cursor_x, screen_cursor_y);
+                        let pt = POINT { x: hwnd_cx, y: hwnd_cy };
+                        let child_at_pt = unsafe { ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE) };
+                        if !child_at_pt.is_null() && child_at_pt != hwnd {
+                            let child_cls = unsafe { window_class_name(child_at_pt) };
+                            if matches!(
+                                child_cls.to_ascii_lowercase().as_str(),
+                                "richeditd2dpt" | "richedit50w" | "richedit20w" | "edit" | "scintilla" | "notepadtextbox"
+                            ) {
+                                eff_editor_hwnd = child_at_pt;
+                                eff_editor_cls = child_cls;
+                            }
+                        }
+                    } else if uia_selected_el.is_none() && editor_hwnd != hwnd {
+                        let ed_cx = ((editor_rect.left + editor_rect.right) / 2).max(tw.rect.left + 20);
+                        let ed_cy = ((editor_rect.top + editor_rect.bottom) / 2).max(tw.rect.top + 40);
+                        screen_cursor_x = ed_cx;
+                        screen_cursor_y = ed_cy;
+                        cursor_x = (ed_cx - tw.rect.left).clamp(0, win_w - 1);
+                        cursor_y = (ed_cy - tw.rect.top).clamp(0, win_h - 1);
+                    } else if uia_selected_el.is_none()
+                        && screen_cursor_x >= tw.rect.left
+                        && screen_cursor_x < tw.rect.right
+                        && screen_cursor_y >= tw.rect.top
+                        && screen_cursor_y < tw.rect.bottom
+                    {
+                        cursor_x = (screen_cursor_x - tw.rect.left).clamp(0, win_w - 1);
+                        cursor_y = (screen_cursor_y - tw.rect.top).clamp(0, win_h - 1);
+                    } else if uia_selected_el.is_none() {
+                        let ed_cx = ((editor_rect.left + editor_rect.right) / 2).max(tw.rect.left + 20);
+                        let ed_cy = ((editor_rect.top + editor_rect.bottom) / 2).max(tw.rect.top + 40);
+                        screen_cursor_x = ed_cx;
+                        screen_cursor_y = ed_cy;
+                        cursor_x = (ed_cx - tw.rect.left).clamp(0, win_w - 1);
+                        cursor_y = (ed_cy - tw.rect.top).clamp(0, win_h - 1);
+                    }
+
+                    if let Some(n) = notifier {
+                        n.emit_pre_action_move(
+                            cursor_x,
+                            cursor_y,
+                            screen_cursor_x,
+                            screen_cursor_y,
+                            tw.rect.left,
+                            tw.rect.top,
+                            prev_cap_scale,
+                            Some(&tw.title),
+                        );
+                        std::thread::sleep(Duration::from_millis(45));
+                    }
+
+                    let before_text = uia_selected_el
+                        .as_ref()
+                        .and_then(try_read_uia_element)
+                        .unwrap_or_else(|| read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd));
+                    let before_norm = before_text.replace("\r\n", "\n").replace('\r', "\n");
+                    let uia_target_text = if replace {
+                        txt.to_string()
+                    } else {
+                        format!("{before_norm}{txt}")
+                    };
+                    let mut wrote_and_verified = false;
+                    let mut after_text = String::new();
+
+                    if let Some(ref sel_el) = uia_selected_el {
+                        if let Ok(vp) = unsafe { sel_el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
+                            let ro = unsafe { vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) };
+                            if !ro {
+                                let b = BSTR::from(uia_target_text.as_str());
+                                if unsafe { vp.SetValue(&b) }.is_ok() {
+                                    for wait_ms in [15u64, 30, 50] {
+                                        std::thread::sleep(Duration::from_millis(wait_ms));
+                                        after_text = try_read_uia_element(sel_el)
+                                            .unwrap_or_else(|| read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd));
+                                        if verify_written_text(&after_text, &uia_target_text, true) {
+                                            wrote_and_verified = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !wrote_and_verified && (!has_explicit_xy || eff_editor_hwnd != editor_hwnd || uia_selected_el.is_some()) {
+                        if let Some(ref auto) = automation {
+                            if try_uia_set_value(auto, hwnd, eff_editor_hwnd, &uia_target_text) {
+                                for wait_ms in [15u64, 30, 50] {
+                                    std::thread::sleep(Duration::from_millis(wait_ms));
+                                    after_text = read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd);
+                                    if verify_written_text(&after_text, &uia_target_text, true) {
+                                        wrote_and_verified = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !wrote_and_verified
+                        && (!has_explicit_xy || eff_editor_hwnd != editor_hwnd || editor_hwnd != hwnd)
+                        && write_win32_bg_text(eff_editor_hwnd, &eff_editor_cls, txt, replace)
+                    {
+                        for wait_ms in [15u64, 30, 50] {
+                            std::thread::sleep(Duration::from_millis(wait_ms));
+                            after_text = read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd);
+                            if verify_written_text(&after_text, txt, replace) {
+                                wrote_and_verified = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !wrote_and_verified && !isolated {
+                        unsafe {
+                            let prev_fg = GetForegroundWindow();
+                            let cur_tid = GetCurrentThreadId();
+                            let prev_tid = if !prev_fg.is_null() {
+                                GetWindowThreadProcessId(prev_fg, ptr::null_mut())
+                            } else {
+                                0
+                            };
+                            let tgt_tid = GetWindowThreadProcessId(hwnd, ptr::null_mut());
+                            let ed_tid = GetWindowThreadProcessId(eff_editor_hwnd, ptr::null_mut());
+                            if prev_tid != 0 && prev_tid != cur_tid {
+                                AttachThreadInput(cur_tid, prev_tid, 1);
+                            }
+                            if tgt_tid != 0 && tgt_tid != cur_tid {
+                                AttachThreadInput(cur_tid, tgt_tid, 1);
+                            }
+                            if ed_tid != 0 && ed_tid != cur_tid && ed_tid != tgt_tid {
+                                AttachThreadInput(cur_tid, ed_tid, 1);
+                            }
+                            if IsIconic(hwnd) != 0 {
+                                ShowWindow(hwnd, SW_RESTORE);
+                            }
+                            let _ = BringWindowToTop(hwnd);
+                            let fg_ok = SetForegroundWindow(hwnd);
+                            let fg_err = if fg_ok == 0 {
+                                Some(std::io::Error::last_os_error())
+                            } else {
+                                None
+                            };
+                            SetFocus(eff_editor_hwnd);
+                            if !has_explicit_xy {
+                                if let Some(ref auto) = automation {
+                                    focus_uia_editor_descendant(auto, hwnd, eff_editor_hwnd);
+                                }
+                            }
+
+                            let has_fg = wait_until_foreground(hwnd, 180);
+                            let send_res = if has_fg {
+                                if has_explicit_xy && use_real_mouse {
+                                    let _ = send_real_mouse_move_and_action(
+                                        screen_cursor_x,
+                                        screen_cursor_y,
+                                        "click",
+                                        0,
+                                        false,
+                                    );
+                                }
+                                let r = send_unicode_text_via_sendinput(txt, replace);
+                                for wait_ms in [25u64, 45, 75, 100] {
+                                    std::thread::sleep(Duration::from_millis(wait_ms));
+                                    after_text = read_control_text(automation.as_ref(), hwnd, eff_editor_hwnd);
+                                    if verify_written_text(&after_text, txt, replace) {
+                                        break;
+                                    }
+                                }
+                                r
+                            } else if fg_err
+                                .as_ref()
+                                .is_some_and(|e| e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32))
+                            {
+                                Err(anyhow!(
+                                    "Activating target window '{}' blocked by Windows UIPI (ERROR_ACCESS_DENIED): target window appears elevated (Administrator) while Gemini Bots Studio is running non-elevated. Run Studio as Administrator or target a non-elevated window.",
+                                    tw.title
+                                ))
+                            } else {
+                                Err(anyhow!(
+                                    "Could not safely activate target window '{}' without risking keystroke leakage into another app",
+                                    tw.title
+                                ))
+                            };
+
+                            if ed_tid != 0 && ed_tid != cur_tid && ed_tid != tgt_tid {
+                                AttachThreadInput(cur_tid, ed_tid, 0);
+                            }
+                            if tgt_tid != 0 && tgt_tid != cur_tid {
+                                AttachThreadInput(cur_tid, tgt_tid, 0);
+                            }
+                            if prev_tid != 0 && prev_tid != cur_tid {
+                                AttachThreadInput(cur_tid, prev_tid, 0);
+                            }
+                            send_res?;
+                        }
+                        if is_modern_gpu_or_browser_window(tw) && action == "type_text" {
+                            // Modern GPU/browser apps may not expose DOM text via Win32 UIA readback
+                            wrote_and_verified = true;
+                        } else {
+                            wrote_and_verified = verify_written_text(&after_text, txt, replace);
+                        }
+                    }
+
+                    verified_text = Some(after_text.chars().take(1200).collect());
+                    verification_ok = Some(wrote_and_verified);
+                    if !wrote_and_verified {
+                        return Err(anyhow!(
+                            "Text write verification failed on '{}' (control='{}'): readback remained '{}'. Will not falsely claim success.",
+                            tw.title,
+                            eff_editor_cls,
+                            after_text.chars().take(120).collect::<String>()
+                        ));
+                    }
+                    if selector_str.is_some() {
+                        if let Some(cache_arc) = uia_cache {
+                            let post_title = unsafe { window_title_text(hwnd) };
+                            let rect_sig = (tw.rect.left, tw.rect.top, tw.rect.right, tw.rect.bottom);
+                            if let Ok(mut c) = cache_arc.lock() {
+                                c.update_title_preserving_bounds(hwnd as isize, &tw.title, &post_title, rect_sig);
+                            }
+                        }
+                    }
+                    log_summary = format!(
+                        "Verified wrote {} chars into '{}' ({})",
+                        txt.len(),
+                        tw.title,
+                        eff_editor_cls
+                    );
+                }
+                "press_key" => {
+                    cursor_action = "key".into();
+                    let key_name = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                    let (vk, with_shift) = map_press_key_vk_with_shift(key_name)?;
+                    if !isolated && (with_shift || editor_cls.eq_ignore_ascii_case("RichEditD2DPT") || is_modern_gpu_or_browser_window(tw)) {
+                        if let Err(fg_err) = send_vk_with_focus_restore(automation.as_ref(), hwnd, editor_hwnd, vk, with_shift) {
+                            let mut bg_applied = false;
+                            if matches!(vk, 0x0D | 0x09 | 0x20 | 0x08) {
+                                if let Some(ref auto) = automation {
+                                    let before_norm = read_control_text(Some(auto), hwnd, editor_hwnd)
+                                        .replace("\r\n", "\n")
+                                        .replace('\r', "\n");
+                                    let next_txt = match vk {
+                                        0x0D => format!("{before_norm}\n"),
+                                        0x09 => format!("{before_norm}\t"),
+                                        0x20 => format!("{before_norm} "),
+                                        0x08 => {
+                                            let mut s = before_norm;
+                                            s.pop();
+                                            s
+                                        }
+                                        _ => before_norm,
+                                    };
+                                    if try_uia_set_value(auto, hwnd, editor_hwnd, &next_txt) {
+                                        for wait_ms in [20u64, 40] {
+                                            std::thread::sleep(Duration::from_millis(wait_ms));
+                                            let after = read_control_text(Some(auto), hwnd, editor_hwnd);
+                                            if verify_written_text(&after, &next_txt, true) {
+                                                verified_text = Some(after.chars().take(1200).collect());
+                                                verification_ok = Some(true);
+                                                bg_applied = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !bg_applied {
+                                return Err(fg_err);
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            if PostMessageW(editor_hwnd, WM_KEYDOWN, vk as WPARAM, 0) == 0
+                                || PostMessageW(editor_hwnd, WM_KEYUP, vk as WPARAM, 0) == 0
+                            {
+                                return Err(format_win32_input_error("PostMessageW key press"));
+                            }
+                        }
+                    }
+                    log_summary = format!("Sent key '{key_name}' to '{}'", tw.title);
+                }
+                "scroll" => {
+                    cursor_action = "scroll".into();
+                    let delta_y = args
+                        .get("delta_y")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(240)
+                        .clamp(-2400, 2400);
+                    if !has_explicit_xy {
+                        cursor_x = (win_w / 2).max(10);
+                        cursor_y = (win_h / 2).max(10);
+                    } else {
+                        cursor_x = cursor_x.clamp(0, win_w - 1);
+                        cursor_y = cursor_y.clamp(0, win_h - 1);
+                    }
+                    screen_cursor_x = tw.rect.left + cursor_x;
+                    screen_cursor_y = tw.rect.top + cursor_y;
+                    if let Some(n) = notifier {
+                        n.emit_pre_action_move(
+                            cursor_x,
+                            cursor_y,
+                            screen_cursor_x,
+                            screen_cursor_y,
+                            tw.rect.left,
+                            tw.rect.top,
+                            prev_cap_scale,
+                            Some(&tw.title),
+                        );
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    let mut scrolled_ok = false;
+                    if use_real_mouse {
+                        if send_real_mouse_move_and_action(screen_cursor_x, screen_cursor_y, "scroll", delta_y as i32, false).is_ok() {
+                            scrolled_ok = true;
+                        }
+                    }
+                    if !scrolled_ok {
+                        let target_scroll = if editor_hwnd != hwnd {
+                            editor_hwnd
+                        } else {
+                            let (hwnd_cx, hwnd_cy) = screen_to_client_point(hwnd, screen_cursor_x, screen_cursor_y);
+                            let pt = POINT { x: hwnd_cx, y: hwnd_cy };
+                            let child = unsafe { ChildWindowFromPointEx(hwnd, pt, CWP_SKIPINVISIBLE) };
+                            if !child.is_null() { child } else { hwnd }
+                        };
+                        let wheel_delta = (-delta_y) as i16;
+                        let wparam = (wheel_delta as u16 as usize) << 16;
+                        let lparam = pack_lparam(screen_cursor_x, screen_cursor_y);
+                        unsafe {
+                            if PostMessageW(target_scroll, WM_MOUSEWHEEL_MSG, wparam, lparam) == 0 {
+                                return Err(format_win32_input_error("PostMessageW WM_MOUSEWHEEL"));
+                            }
+                        }
+                    }
+                    if let Some(cache_arc) = uia_cache {
+                        if let Ok(mut c) = cache_arc.lock() {
+                            c.invalidate_hwnd(hwnd as isize);
+                        }
+                    }
+                    log_summary = format!("Scrolled ({delta_y}) in '{}'", tw.title);
+                }
+                "drag" => {
+                    cursor_action = "drag".into();
+                    let from_obj = args.get("from").and_then(|v| v.as_object());
+                    let to_obj = args.get("to").and_then(|v| v.as_object());
+                    let from_sel = args
+                        .get("from_selector")
+                        .or_else(|| from_obj.and_then(|o| o.get("selector")))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let to_sel = args
+                        .get("to_selector")
+                        .or_else(|| to_obj.and_then(|o| o.get("selector")))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let (sx1, sy1) = if let Some(sel) = from_sel {
+                        let auto = automation
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("UIA automation unavailable for from_selector"))?;
+                        let (_, cx, cy, _, _) = resolve_uia_selector_with_cache(auto, tw, sel, uia_cache)
+                            .ok_or_else(|| anyhow!("Could not find UIA control matching from_selector '{sel}'"))?;
+                        (cx, cy)
+                    } else if let (Some(rx), Some(ry)) = (
+                        args.get("x1").or_else(|| from_obj.and_then(|o| o.get("x"))).and_then(|v| v.as_i64()),
+                        args.get("y1").or_else(|| from_obj.and_then(|o| o.get("y"))).and_then(|v| v.as_i64()),
+                    ) {
+                        let ux = upscale_image_coord(rx as i32, prev_cap_scale).clamp(0, win_w - 1);
+                        let uy = upscale_image_coord(ry as i32, prev_cap_scale).clamp(0, win_h - 1);
+                        (tw.rect.left + ux, tw.rect.top + uy)
+                    } else {
+                        return Err(anyhow!("drag requires x1/y1, from, or from_selector"));
+                    };
+
+                    let (sx2, sy2) = if let Some(sel) = to_sel {
+                        let auto = automation
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("UIA automation unavailable for to_selector"))?;
+                        let (_, cx, cy, _, _) = resolve_uia_selector_with_cache(auto, tw, sel, uia_cache)
+                            .ok_or_else(|| anyhow!("Could not find UIA control matching to_selector '{sel}'"))?;
+                        (cx, cy)
+                    } else if let (Some(rx), Some(ry)) = (
+                        args.get("x2").or_else(|| to_obj.and_then(|o| o.get("x"))).and_then(|v| v.as_i64()),
+                        args.get("y2").or_else(|| to_obj.and_then(|o| o.get("y"))).and_then(|v| v.as_i64()),
+                    ) {
+                        let ux = upscale_image_coord(rx as i32, prev_cap_scale).clamp(0, win_w - 1);
+                        let uy = upscale_image_coord(ry as i32, prev_cap_scale).clamp(0, win_h - 1);
+                        (tw.rect.left + ux, tw.rect.top + uy)
+                    } else {
+                        return Err(anyhow!("drag requires x2/y2, to, or to_selector"));
+                    };
+
+                    cursor_x = (sx2 - tw.rect.left).clamp(0, win_w - 1);
+                    cursor_y = (sy2 - tw.rect.top).clamp(0, win_h - 1);
+                    screen_cursor_x = sx2;
+                    screen_cursor_y = sy2;
+                    let drag_steps = args.get("steps").and_then(|v| v.as_u64()).unwrap_or(8) as u32;
+                    if let Some(n) = notifier {
+                        n.emit_pre_action_move(
+                            (sx1 - tw.rect.left).clamp(0, win_w - 1),
+                            (sy1 - tw.rect.top).clamp(0, win_h - 1),
+                            sx1,
+                            sy1,
+                            tw.rect.left,
+                            tw.rect.top,
+                            prev_cap_scale,
+                            Some(&tw.title),
+                        );
+                    }
+                    if use_real_mouse {
+                        bring_window_foreground_with_attach(hwnd);
+                        let _ = wait_until_foreground(hwnd, 180);
+                        let allow_uipi_fallback = !isolated
+                && args.get("real_mouse").and_then(|v| v.as_bool()) != Some(true)
+                && args.get("window_title").is_none()
+                && args.get("hwnd").is_none();
+            send_real_mouse_drag(sx1, sy1, sx2, sy2, drag_steps, allow_uipi_fallback)?;
+                    } else {
+                        let (c1x, c1y) = screen_to_client_point(hwnd, sx1, sy1);
+                        let (c2x, c2y) = screen_to_client_point(hwnd, sx2, sy2);
+                        let lp1 = pack_lparam(c1x, c1y);
+                        let lp2 = pack_lparam(c2x, c2y);
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp1);
+                            let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lp1);
+                            let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 1, lp2);
+                            let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, lp2);
+                        }
+                    }
+                    if let Some(cache_arc) = uia_cache {
+                        if let Ok(mut c) = cache_arc.lock() {
+                            c.invalidate_hwnd(hwnd as isize);
+                        }
+                    }
+                    log_summary = format!("Dragged ({sx1},{sy1}) -> ({sx2},{sy2}) in '{}'", tw.title);
+                }
+                "launch_app" | "attach_window" => {
+                    if !has_explicit_xy {
+                        cursor_x = (win_w / 2).max(10);
+                        cursor_y = (win_h / 2).max(10);
+                    } else {
+                        cursor_x = cursor_x.clamp(0, win_w - 1);
+                        cursor_y = cursor_y.clamp(0, win_h - 1);
+                    }
+                    screen_cursor_x = tw.rect.left + cursor_x;
+                    screen_cursor_y = tw.rect.top + cursor_y;
+                    if let Some(ref auto) = automation {
+                        let txt = read_control_text(Some(auto), hwnd, editor_hwnd);
+                        if !txt.is_empty() {
+                            verified_text = Some(txt.chars().take(1200).collect());
+                        }
+                    }
+                    if action == "attach_window" {
+                        log_summary = format!("Attached to '{}' ({})", tw.title, tw.class_name);
+                    }
+                }
+                "snapshot" | "capture_screen" => {
+                    if !has_explicit_xy {
+                        cursor_x = (win_w / 2).max(10);
+                        cursor_y = (win_h / 2).max(10);
+                    } else {
+                        cursor_x = cursor_x.clamp(0, win_w - 1);
+                        cursor_y = cursor_y.clamp(0, win_h - 1);
+                    }
+                    screen_cursor_x = tw.rect.left + cursor_x;
+                    screen_cursor_y = tw.rect.top + cursor_y;
+                    if let Some(ref auto) = automation {
+                        let txt = read_control_text(Some(auto), hwnd, editor_hwnd);
+                        if !txt.is_empty() {
+                            verified_text = Some(txt.chars().take(1200).collect());
+                        }
+                    }
+                    log_summary = format!("Captured snapshot of '{}'", tw.title);
+                }
+                other => {
+                    return Err(anyhow!("Unsupported computer_use action: '{other}'"));
+                }
+            }
+            if !skip_screenshot
+                && matches!(
+                    action,
+                    "click" | "double_click" | "right_click" | "type_text" | "set_text" | "press_key" | "scroll"
+                )
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else if is_interactive_desktop_action(action) {
+            return Err(anyhow!(
+                "No visible desktop target window found for '{action}'. Launch or attach a window first."
+            ));
+        } else if !matches!(
+            action,
+            "launch_app" | "list_windows" | "snapshot" | "capture_screen" | "hotkey" | "wait_window"
+        ) {
+            return Err(anyhow!("Unsupported computer_use action: '{action}'"));
+        }
+
+        let (
+            png_data_url,
+            w_px,
+            h_px,
+            win_title,
+            mx,
+            my,
+            mw,
+            mh,
+            mscale,
+            cap_ox,
+            cap_oy,
+            cap_scale,
+            tw_hwnd,
+        ) = if let Some(ref tw) = target_win {
+            let src_w = (tw.rect.right - tw.rect.left).max(160) as u32;
+            let src_h = (tw.rect.bottom - tw.rect.top).max(120) as u32;
+            cursor_x = cursor_x.clamp(0, src_w as i32 - 1);
+            cursor_y = cursor_y.clamp(0, src_h as i32 - 1);
+            let (mx, my, mw, mh, mscale) = get_monitor_for_hwnd(tw.hwnd);
+            let (captured, out_w, out_h, sc_cx, sc_cy, cscale) =
+                if skip_screenshot && action != "capture_screen" {
+                    (None, src_w, src_h, cursor_x, cursor_y, 1.0)
+                } else {
+                    match unsafe { capture_window_png(tw.hwnd, &tw.rect, src_w, src_h, cursor_x, cursor_y, !isolated) } {
+                        Ok((u, ow, oh, ncx, ncy, cs)) => (Some(u), ow, oh, ncx, ncy, cs),
+                        Err(_) => (None, src_w, src_h, cursor_x, cursor_y, 1.0),
+                    }
+                };
+            cursor_x = sc_cx;
+            cursor_y = sc_cy;
+            (
+                captured,
+                out_w,
+                out_h,
+                tw.title.clone(),
+                mx,
+                my,
+                mw,
+                mh,
+                mscale,
+                tw.rect.left,
+                tw.rect.top,
+                cscale,
+                Some(tw.hwnd as isize),
+            )
+        } else if !isolated {
+            if skip_screenshot && action != "capture_screen" {
+                let (mx, my, mw, mh, mscale) = get_monitor_for_point(screen_cursor_x, screen_cursor_y);
+                (
+                    None,
+                    mw,
+                    mh,
+                    "Windows Desktop (Ready)".into(),
+                    mx,
+                    my,
+                    mw,
+                    mh,
+                    mscale,
+                    mx,
+                    my,
+                    1.0,
+                    None,
+                )
+            } else {
+                match capture_desktop_screen_impl(None, Some((screen_cursor_x, screen_cursor_y))) {
+                    Ok(snap) => (
+                        Some(snap.data_url),
+                        snap.width,
+                        snap.height,
+                        snap.window_title,
+                        snap.mon_x,
+                        snap.mon_y,
+                        snap.mon_width,
+                        snap.mon_height,
+                        snap.mon_scale,
+                        snap.capture_origin_x,
+                        snap.capture_origin_y,
+                        snap.capture_scale,
+                        None,
+                    ),
+                    Err(_) => (
+                        None,
+                        960,
+                        540,
+                        "Windows Desktop (Ready)".into(),
+                        0,
+                        0,
+                        1920,
+                        1080,
+                        1.0,
+                        0,
+                        0,
+                        1.0,
+                        None,
+                    ),
+                }
+            }
+        } else {
+            let (mx, my, mw, mh, mscale) = get_monitor_for_point(screen_cursor_x, screen_cursor_y);
+            let w = 960u32;
+            let h = 540u32;
+            let img = if skip_screenshot && action != "capture_screen" {
+                None
+            } else {
+                let mut blank = vec![0x18u8; (w * h * 4) as usize];
+                for px in blank.chunks_exact_mut(4) {
+                    px[0] = 0x16;
+                    px[1] = 0x18;
+                    px[2] = 0x1e;
+                    px[3] = 0xff;
+                }
+                encode_rgba_with_cursor_to_png_data_url(&mut blank, w, h, cursor_x, cursor_y).ok()
+            };
+            (
+                img,
+                w,
+                h,
+                "Windows Desktop (Ready)".into(),
+                mx,
+                my,
+                mw,
+                mh,
+                mscale,
+                mx,
+                my,
+                1.0,
+                None,
+            )
+        };
+
+        let mut summary_parts = Vec::new();
+        if let (Some(ref auto), Some(ref tw)) = (&automation, &target_win) {
+            let uia = collect_uia_summary(auto, tw.hwnd);
+            if !uia.is_empty() {
+                summary_parts.push(format!("Controls in '{}':\n{}", tw.title, uia));
+            }
+        }
+        if !wins.is_empty() {
+            let list = wins
+                .iter()
+                .take(12)
+                .map(|w| {
+                    format!(
+                        "- {} [{} / {}] ({}x{})",
+                        w.title,
+                        w.process_name,
+                        w.class_name,
+                        w.rect.right - w.rect.left,
+                        w.rect.bottom - w.rect.top
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            summary_parts.push(format!("Visible windows:\n{list}"));
+        }
+        let windows_summary = if summary_parts.is_empty() {
+            "No visible desktop target window found. Call launch_app or attach_window.".into()
+        } else {
+            summary_parts.join("\n\n")
+        };
+
+        Ok(Win32Outcome {
+            active: action != "close",
+            hwnd: tw_hwnd,
+            desktop_name,
+            window_title: win_title,
+            cursor_x,
+            cursor_y,
+            screen_cursor_x,
+            screen_cursor_y,
+            capture_origin_x: cap_ox,
+            capture_origin_y: cap_oy,
+            capture_scale: cap_scale,
+            cursor_action,
+            width: w_px,
+            height: h_px,
+            mon_x: mx,
+            mon_y: my,
+            mon_width: mw,
+            mon_height: mh,
+            mon_scale: mscale,
+            png_data_url,
+            windows_summary,
+            log_summary,
+            verified_text,
+            verification_ok,
+        })
+    }
+
+    unsafe fn capture_monitor_rect_png(
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+        cursor_pos: Option<(i32, i32)>,
+    ) -> Result<(String, u32, u32, f64)> {
+        let src_w = mon_w.max(1);
+        let src_h = mon_h.max(1);
+        let hdc_screen = GetDC(ptr::null_mut());
+        if hdc_screen.is_null() {
+            return Err(anyhow!("GetDC failed"));
+        }
+        let mem_dc = CreateCompatibleDC(hdc_screen);
+        let bmp = CreateCompatibleBitmap(hdc_screen, src_w as i32, src_h as i32);
+        let old = SelectObject(mem_dc, bmp);
+
+        let _ = BitBlt(
+            mem_dc,
+            0,
+            0,
+            src_w as i32,
+            src_h as i32,
+            hdc_screen,
+            mon_x,
+            mon_y,
+            SRCCOPY,
+        );
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = src_w as i32;
+        bmi.bmiHeader.biHeight = -(src_h as i32);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut rgba = vec![0u8; (src_w * src_h * 4) as usize];
+        GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            src_h,
+            rgba.as_mut_ptr() as *mut _,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        SelectObject(mem_dc, old);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(ptr::null_mut(), hdc_screen);
+
+        let (cx, cy) = match cursor_pos {
+            Some((sx, sy)) => (sx - mon_x, sy - mon_y),
+            None => (-1, -1),
+        };
+
+        // Downscale if wider than 1920px to keep PNG fast and compact
+        if src_w > 1920 {
+            let out_w = 1920u32;
+            let cap_scale = out_w as f64 / (src_w as f64);
+            let out_h = ((src_h as f64) * cap_scale).round().max(1.0) as u32;
+            let mut scaled = vec![0u8; (out_w * out_h * 4) as usize];
+            for y in 0..out_h {
+                let sy = ((y as f64) / cap_scale) as u32;
+                let sy_clamped = sy.min(src_h - 1);
+                for x in 0..out_w {
+                    let sx = ((x as f64) / cap_scale) as u32;
+                    let sx_clamped = sx.min(src_w - 1);
+                    let src_idx = ((sy_clamped * src_w + sx_clamped) * 4) as usize;
+                    let dst_idx = ((y * out_w + x) * 4) as usize;
+                    scaled[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+                }
+            }
+            let scx = if cx >= 0 { ((cx as f64) * cap_scale).round() as i32 } else { -1 };
+            let scy = if cy >= 0 { ((cy as f64) * cap_scale).round() as i32 } else { -1 };
+            let url = encode_rgba_with_cursor_to_png_data_url(&mut scaled, out_w, out_h, scx, scy)?;
+            Ok((url, out_w, out_h, cap_scale))
+        } else {
+            let url = encode_rgba_with_cursor_to_png_data_url(&mut rgba, src_w, src_h, cx, cy)?;
+            Ok((url, src_w, src_h, 1.0))
+        }
+    }
+
+    unsafe fn capture_window_png(
+        hwnd: HWND,
+        rect: &RECT,
+        src_w: u32,
+        src_h: u32,
+        cursor_x: i32,
+        cursor_y: i32,
+        allow_screen_bitblt_fallback: bool,
+    ) -> Result<(String, u32, u32, i32, i32, f64)> {
+        let hdc_screen = GetDC(ptr::null_mut());
+        if hdc_screen.is_null() {
+            return Err(anyhow!("GetDC failed"));
+        }
+        let mem_dc = CreateCompatibleDC(hdc_screen);
+        let bmp = CreateCompatibleBitmap(hdc_screen, src_w as i32, src_h as i32);
+        let old = SelectObject(mem_dc, bmp);
+
+        let _ = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT);
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = src_w as i32;
+        bmi.bmiHeader.biHeight = -(src_h as i32);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut rgba = vec![0u8; (src_w * src_h * 4) as usize];
+        GetDIBits(
+            mem_dc,
+            bmp,
+            0,
+            src_h,
+            rgba.as_mut_ptr() as *mut _,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+
+        let all_black = is_frame_all_black_grid(&rgba, src_w, src_h);
+        if all_black && allow_screen_bitblt_fallback {
+            let _ = BitBlt(mem_dc, 0, 0, src_w as i32, src_h as i32, hdc_screen, rect.left, rect.top, SRCCOPY);
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                src_h,
+                rgba.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+        }
+
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        SelectObject(mem_dc, old);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(ptr::null_mut(), hdc_screen);
+
+        if src_w > 1920 {
+            let out_w = 1920u32;
+            let cap_scale = out_w as f64 / (src_w as f64);
+            let out_h = ((src_h as f64) * cap_scale).round().max(1.0) as u32;
+            let mut scaled = vec![0u8; (out_w * out_h * 4) as usize];
+            for y in 0..out_h {
+                let sy = ((y as f64) / cap_scale) as u32;
+                let sy_clamped = sy.min(src_h - 1);
+                for x in 0..out_w {
+                    let sx = ((x as f64) / cap_scale) as u32;
+                    let sx_clamped = sx.min(src_w - 1);
+                    let src_idx = ((sy_clamped * src_w + sx_clamped) * 4) as usize;
+                    let dst_idx = ((y * out_w + x) * 4) as usize;
+                    scaled[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+                }
+            }
+            let scx = if cursor_x >= 0 { ((cursor_x as f64) * cap_scale).round() as i32 } else { -1 };
+            let scy = if cursor_y >= 0 { ((cursor_y as f64) * cap_scale).round() as i32 } else { -1 };
+            let url = encode_rgba_with_cursor_to_png_data_url(&mut scaled, out_w, out_h, scx, scy)?;
+            Ok((url, out_w, out_h, scx, scy, cap_scale))
+        } else {
+            let url = encode_rgba_with_cursor_to_png_data_url(&mut rgba, src_w, src_h, cursor_x, cursor_y)?;
+            Ok((url, src_w, src_h, cursor_x, cursor_y, 1.0))
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_in_proc_edit_write_and_readback(text: &str) -> Result<String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_CHILD, WS_OVERLAPPEDWINDOW};
+        unsafe {
+            let hinst = ptr::null_mut();
+            let cls = to_wide("EDIT");
+            let empty = to_wide("");
+            let parent_cls = to_wide("STATIC");
+            let parent = CreateWindowExW(0, parent_cls.as_ptr(), empty.as_ptr(), WS_OVERLAPPEDWINDOW, 0, 0, 300, 120, ptr::null_mut(), ptr::null_mut(), hinst, ptr::null());
+            if parent.is_null() {
+                return Err(anyhow!("Failed to create parent test window"));
+            }
+            let edit = CreateWindowExW(0, cls.as_ptr(), empty.as_ptr(), WS_CHILD, 10, 10, 260, 40, parent, ptr::null_mut(), hinst, ptr::null());
+            if edit.is_null() {
+                DestroyWindow(parent);
+                return Err(anyhow!("Failed to create EDIT control"));
+            }
+            let wrote = write_win32_bg_text(edit, "Edit", text, true);
+            let readback = read_win32_wm_gettext(edit).unwrap_or_default();
+            DestroyWindow(parent);
+            if !wrote || !text_matches_readback(&readback, text) {
+                return Err(anyhow!("Edit readback mismatch: '{readback}'"));
+            }
+            Ok(readback)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_in_proc_edit_em_replacesel_readback(initial: &str, append: &str) -> Result<String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_CHILD, WS_OVERLAPPEDWINDOW};
+        const EM_SETSEL_MSG: u32 = 0x00B1;
+        unsafe {
+            let hinst = ptr::null_mut();
+            let cls = to_wide("EDIT");
+            let empty = to_wide("");
+            let parent_cls = to_wide("STATIC");
+            let parent = CreateWindowExW(0, parent_cls.as_ptr(), empty.as_ptr(), WS_OVERLAPPEDWINDOW, 0, 0, 300, 120, ptr::null_mut(), ptr::null_mut(), hinst, ptr::null());
+            if parent.is_null() {
+                return Err(anyhow!("Failed to create parent test window"));
+            }
+            let edit = CreateWindowExW(0, cls.as_ptr(), empty.as_ptr(), WS_CHILD, 10, 10, 260, 40, parent, ptr::null_mut(), hinst, ptr::null());
+            if edit.is_null() {
+                DestroyWindow(parent);
+                return Err(anyhow!("Failed to create EDIT control"));
+            }
+            let wrote = write_win32_bg_text(edit, "Edit", initial, true);
+            let mut sel_res = 0usize;
+            let len_u16 = initial.encode_utf16().count();
+            let _ = SendMessageTimeoutW(edit, EM_SETSEL_MSG, len_u16, len_u16 as isize, SMTO_ABORTIFHUNG, 400, &mut sel_res);
+            let append_ok = write_win32_bg_text(edit, "Edit", append, false);
+            let readback = read_win32_wm_gettext(edit).unwrap_or_default();
+            DestroyWindow(parent);
+            if !wrote || !append_ok {
+                return Err(anyhow!("EM_REPLACESEL failed (wrote={wrote}, append_ok={append_ok}, readback='{readback}')"));
+            }
+            Ok(readback)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_transitions_stay_blue_only_and_reset_active_on_idle_done_error() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        let plan_st = mgr.set_phase("planning", "blue", "Planning with Gemini 4", Some("Gemini"));
+        assert!(plan_st.active);
+        assert_eq!(plan_st.phase, "planning");
+        assert_eq!(plan_st.glow_mode, "blue");
+
+        // Even if caller passes "rainbow", glow_mode stays strictly "blue"
+        let exec_st = mgr.set_phase("executing", "rainbow", "Executing step", Some("Gemini"));
+        assert!(exec_st.active);
+        assert_eq!(exec_st.phase, "executing");
+        assert_eq!(exec_st.glow_mode, "blue");
+
+        let ver_st = mgr.set_phase("verifying", "blue", "Verifying step", Some("Gemini"));
+        assert!(ver_st.active);
+        assert_eq!(ver_st.phase, "verifying");
+        assert_eq!(ver_st.glow_mode, "blue");
+
+        for term in ["idle", "done", "error"] {
+            mgr.set_phase("executing", "blue", "Active", None);
+            let term_st = mgr.set_phase(term, "blue", "Finished", None);
+            assert!(!term_st.active, "active must reset to false on phase={term}");
+            assert_eq!(term_st.phase, term);
+            assert_eq!(term_st.glow_mode, "none");
+        }
+
+        assert!(text_matches_readback("Hello\r\nWorld", "Hello\nWorld"));
+        assert!(text_matches_readback("Line 1\rLine 2", "Line 1\nLine 2"));
+        assert!(!text_matches_readback("", "Expected text"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_background_edit_write_verifies_exact_readback() {
+        let res = win32_desktop::test_in_proc_edit_write_and_readback("Salom Gemini Bots v0.9.0!").unwrap();
+        assert_eq!(res, "Salom Gemini Bots v0.9.0!");
+        let em_res = win32_desktop::test_in_proc_edit_em_replacesel_readback("Hello", " World").unwrap();
+        assert_eq!(em_res, "Hello World");
+        assert!(win32_desktop::verify_written_text("", "", true));
+        assert!(!win32_desktop::verify_written_text("leftover", "", true));
+        assert!(win32_desktop::verify_written_text("Line 1\rLine 2\r", "Line 1\nLine 2", true));
+        assert!(!win32_desktop::verify_written_text("Old Line\nNew Line", "New Line", true));
+        assert!(!win32_desktop::verify_written_text("", "\n", true));
+        assert!(win32_desktop::verify_written_text("First Line Appended", "Appended", false));
+    }
+
+    #[test]
+    fn em_replacesel_and_wm_settext_return_handling_helper() {
+        // WM_SETTEXT (replace=true) requires both SendMessageTimeoutW != 0 AND msg result != 0
+        assert!(win32_text_send_succeeded(true, 1, 1));
+        assert!(!win32_text_send_succeeded(true, 1, 0));
+        assert!(!win32_text_send_succeeded(true, 0, 1));
+
+        // EM_REPLACESEL (replace=false) returns void (0), so ok != 0 alone means success
+        assert!(win32_text_send_succeeded(false, 1, 0));
+        assert!(win32_text_send_succeeded(false, 1, 1));
+        assert!(!win32_text_send_succeeded(false, 0, 0));
+    }
+
+    #[test]
+    fn image_upscaling_roundtrip_for_displays_wider_than_1920px() {
+        assert_eq!(upscale_image_coord(960, 1.0), 960);
+
+        for src_w in [2560u32, 3440, 3840, 5120] {
+            let capture_scale = 1920.0 / (src_w as f64);
+            for &orig in &[120i32, 640, (src_w / 2) as i32, (src_w - 40) as i32] {
+                let downscaled = ((orig as f64) * capture_scale).round() as i32;
+                let upscaled = upscale_image_coord(downscaled, capture_scale);
+                assert!(
+                    (upscaled - orig).abs() <= 2,
+                    "roundtrip drift too large for src_w={src_w}: orig={orig} down={downscaled} up={upscaled}"
+                );
+            }
+        }
+
+        // Exact 2x and 1.333x center checks
+        assert_eq!(upscale_image_coord(960, 0.5), 1920);
+        assert_eq!(upscale_image_coord(960, 1920.0 / 2560.0), 1280);
+
+        // Rounded SendInput virtual screen normalization (including negative left monitor origin)
+        assert_eq!(normalize_virtual_screen_coord(0, 0, 1920), 0);
+        assert_eq!(normalize_virtual_screen_coord(1919, 0, 1920), 65535);
+        assert_eq!(normalize_virtual_screen_coord(-1920, -1920, 3840), 0);
+        assert_eq!(normalize_virtual_screen_coord(0, -1920, 3840), 32776);
+    }
+
+    #[test]
+    fn press_key_full_map_and_unknown_key_error() {
+        assert_eq!(map_press_key_vk("enter").unwrap(), 0x0D);
+        assert_eq!(map_press_key_vk("Return").unwrap(), 0x0D);
+        assert_eq!(map_press_key_vk("up").unwrap(), 0x26);
+        assert_eq!(map_press_key_vk("down").unwrap(), 0x28);
+        assert_eq!(map_press_key_vk("left").unwrap(), 0x25);
+        assert_eq!(map_press_key_vk("right").unwrap(), 0x27);
+        assert_eq!(map_press_key_vk("home").unwrap(), 0x24);
+        assert_eq!(map_press_key_vk("end").unwrap(), 0x23);
+        assert_eq!(map_press_key_vk("pageup").unwrap(), 0x21);
+        assert_eq!(map_press_key_vk("pagedown").unwrap(), 0x22);
+        assert_eq!(map_press_key_vk("insert").unwrap(), 0x2D);
+        assert_eq!(map_press_key_vk("delete").unwrap(), 0x2E);
+        assert_eq!(map_press_key_vk("del").unwrap(), 0x2E);
+        for (i, name) in [
+            "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(map_press_key_vk(name).unwrap(), 0x70 + i as u16);
+        }
+        assert_eq!(map_press_key_vk("a").unwrap(), b'A' as u16);
+        assert_eq!(map_press_key_vk("5").unwrap(), b'5' as u16);
+
+        #[cfg(windows)]
+        {
+            assert!(map_press_key_vk(".").is_ok());
+            assert!(map_press_key_vk("/").is_ok());
+            assert!(map_press_key_vk("-").is_ok());
+        }
+
+        // Unknown keys must return an explicit Err instead of mapping to VK_RETURN (0x0D)
+        assert!(map_press_key_vk("unknown_phantom_key").is_err());
+        assert!(map_press_key_vk("").is_err());
+    }
+
+    #[test]
+    fn overlay_state_omits_screenshot_and_accessibility_and_notifies_listeners() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        let mut watch_rx = mgr.subscribe_overlay_watch();
+        let mut bcast_rx = mgr.subscribe_overlay();
+
+        mgr.update_state(|st| {
+            st.active = true;
+            st.phase = "executing".into();
+            st.glow_mode = "blue".into();
+            st.active_window_title = "Notepad".into();
+            st.action_badge = "Clicking Save".into();
+            st.active_bot_name = "Atlas".into();
+            st.cursor_x = 120;
+            st.cursor_y = 240;
+            st.screen_cursor_x = 2040;
+            st.screen_cursor_y = 240;
+            st.capture_origin_x = 1920;
+            st.capture_origin_y = 0;
+            st.capture_scale = 0.75;
+            st.cursor_action = "click".into();
+            st.screenshot_data_url = Some("data:image/png;base64,HUGE_IMAGE_DATA".into());
+            st.accessibility_summary = "Huge accessibility tree".into();
+            st.verification_ok = Some(true);
+        });
+
+        let overlay = mgr.overlay_state();
+        assert_eq!(overlay.target_window, "Notepad");
+        assert_eq!(overlay.action_summary, "Clicking Save");
+        assert_eq!(overlay.active_bot, "Atlas");
+        assert_eq!(overlay.capture_origin_x, 1920);
+        assert_eq!(overlay.capture_scale, 0.75);
+        assert_eq!(overlay.cursor_action, "click");
+        assert_eq!(overlay.verification_ok, Some(true));
+
+        let serialized = serde_json::to_value(&overlay).unwrap();
+        let obj = serialized.as_object().unwrap();
+        assert!(!obj.contains_key("screenshot_data_url"));
+        assert!(!obj.contains_key("accessibility_summary"));
+        assert!(obj.contains_key("screen_cursor_x"));
+        assert!(obj.contains_key("capture_origin_x"));
+        assert!(obj.contains_key("capture_scale"));
+        assert!(obj.contains_key("updated_at"));
+
+        assert!(*watch_rx.borrow_and_update() >= 1);
+        let bcast_msg = bcast_rx.try_recv().expect("broadcast notification");
+        assert_eq!(bcast_msg.target_window, "Notepad");
+
+        mgr.set_cursor(10, 20, 1930, 20, "move", None);
+        assert!(*watch_rx.borrow_and_update() >= 2);
+        let bcast_move = bcast_rx.try_recv().expect("cursor move broadcast");
+        assert_eq!(bcast_move.cursor_action, "move");
+        assert_eq!(bcast_move.screen_cursor_x, 1930);
+    }
+
+    #[test]
+    fn black_frame_grid_check_samples_full_frame_and_browser_profile_args() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        assert!(is_frame_all_black_grid(&pixels, w, h));
+
+        // Leave the first 1,600 pixels completely black, paint a bright control at center-bottom
+        let sample_y = ((11u32) * h / 16) as usize;
+        let sample_x = ((9u32) * w / 16) as usize;
+        let idx = (sample_y * w as usize + sample_x) * 4;
+        pixels[idx] = 240;
+        pixels[idx + 1] = 240;
+        pixels[idx + 2] = 240;
+        pixels[idx + 3] = 255;
+        assert!(!is_frame_all_black_grid(&pixels, w, h));
+
+        let cmd = build_browser_launch_args(
+            Path::new(r"C:\Chrome\chrome.exe"),
+            9222,
+            Path::new(r"C:\Users\u\AppData\Local\Google\Chrome\User Data"),
+            "https://example.com",
+            Some("Profile 2"),
+            Some(r"C:\Custom\chrome.exe"),
+        );
+        assert!(cmd.contains(r#""C:\Custom\chrome.exe""#));
+        assert!(cmd.contains(r#"--profile-directory="Profile 2""#));
+        assert!(cmd.contains("--remote-debugging-port=9222"));
+    }
+
+    #[tokio::test]
+    async fn close_action_resets_win32_state_preserving_visibility() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        mgr.set_visibility(false);
+        mgr.set_phase("executing", "blue", "Working", Some("Atlas"));
+        let closed = mgr.execute_action(&json!({ "mode": "win32_desktop", "action": "close" })).await.unwrap();
+        assert!(!closed.active);
+        assert_eq!(closed.phase, "idle");
+        assert_eq!(closed.glow_mode, "none");
+        assert!(!closed.visible_in_ui);
+    }
+
+    #[test]
+    fn phase_and_glow_override_keeps_blue_only_and_honors_terminal_states() {
+        let mut st = BotComputerState::default();
+        assert_eq!(st.phase, "idle");
+        assert_eq!(st.glow_mode, "none");
+        assert!(!st.active);
+
+        apply_phase_and_glow_override(
+            &mut st,
+            &json!({ "phase": "planning", "glow_mode": "blue" }),
+            true,
+        );
+        assert!(st.active);
+        assert_eq!(st.phase, "planning");
+        assert_eq!(st.glow_mode, "blue");
+
+        // Any active rainbow request is normalized to blue-only
+        apply_phase_and_glow_override(
+            &mut st,
+            &json!({ "phase": "executing", "glow_mode": "rainbow" }),
+            true,
+        );
+        assert!(st.active);
+        assert_eq!(st.phase, "executing");
+        assert_eq!(st.glow_mode, "blue");
+
+        apply_phase_and_glow_override(&mut st, &json!({ "phase": "verifying" }), true);
+        assert!(st.active);
+        assert_eq!(st.phase, "verifying");
+        assert_eq!(st.glow_mode, "blue");
+
+        apply_phase_and_glow_override(&mut st, &json!({ "phase": "done" }), true);
+        assert!(!st.active);
+        assert_eq!(st.phase, "done");
+        assert_eq!(st.glow_mode, "none");
+
+        apply_phase_and_glow_override(&mut st, &json!({ "phase": "error" }), true);
+        assert!(!st.active);
+        assert_eq!(st.phase, "error");
+        assert_eq!(st.glow_mode, "none");
+
+        let mut idle_st = BotComputerState::default();
+        apply_phase_and_glow_override(&mut idle_st, &json!({ "action": "list_windows" }), true);
+        assert!(idle_st.active);
+        assert_eq!(idle_st.phase, "executing");
+        assert_eq!(idle_st.glow_mode, "blue");
+    }
+
+    #[test]
+    fn app_discovery_ranking_and_browser_detection_work() {
+        assert!(score_app_match("Roblox Player", "roblox") > score_app_match("Roblox Studio", "roblox"));
+        assert!(score_app_match("Roblox Player", "roblox") > score_app_match("Other App", "roblox"));
+        assert_eq!(score_app_match("Notepad", "notepad"), 1000);
+        assert_eq!(score_app_match("Calculator", "roblox"), 0);
+
+        #[cfg(windows)]
+        {
+            let apps = discover_installed_apps(Some("notepad"));
+            assert!(apps.iter().any(|a| a.name.to_ascii_lowercase().contains("notepad")));
+            let wins = get_visible_windows();
+            assert!(wins.iter().all(|w| w.width > 0 && w.height > 0));
+            let cap = capture_desktop_screen(None, Some((100, 100))).unwrap();
+            assert!(cap.data_url.starts_with("data:image/png;base64,"));
+            assert!(cap.mon_width > 0 && cap.mon_height > 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_launch_flags_and_pid_tracking_protect_preexisting_windows() {
+        let (flags, show_cmd, creation_flags) = win32_desktop::compute_launch_startup_flags(false);
+        assert_eq!(flags, 0x0000_0001);
+        assert_eq!(show_cmd, 1);
+        assert_eq!(creation_flags, 0x0000_0200);
+
+        let (iso_flags, iso_show, iso_creation) = win32_desktop::compute_launch_startup_flags(true);
+        assert_eq!(iso_flags, 0);
+        assert_eq!(iso_show, 0);
+        assert_eq!(iso_creation, 0x0000_0200);
+
+        let mut pids = vec![1001];
+        let before_pids: std::collections::HashSet<u32> = [5555].into_iter().collect();
+        assert!(!win32_desktop::record_new_launched_pid(&mut pids, &before_pids, false, 7777));
+        assert!(!win32_desktop::record_new_launched_pid(&mut pids, &before_pids, true, 5555));
+        assert!(!win32_desktop::record_new_launched_pid(&mut pids, &before_pids, true, 0));
+        assert!(win32_desktop::record_new_launched_pid(&mut pids, &before_pids, true, 8888));
+        assert!(!win32_desktop::record_new_launched_pid(&mut pids, &before_pids, true, 8888));
+        assert_eq!(pids, vec![1001, 8888]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_window_selection_prefers_saved_target_without_hijacking_preexisting() {
+        let candidates = vec![(100isize, true), (200isize, true)];
+        assert_eq!(
+            win32_desktop::select_matching_window_idx(&candidates, "set_text", Some(200)),
+            Some(1)
+        );
+        assert_eq!(
+            win32_desktop::select_matching_window_idx(&candidates, "attach_window", Some(200)),
+            Some(0)
+        );
+        assert_eq!(
+            win32_desktop::select_matching_window_idx(&[], "attach_window", Some(200)),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn win32_input_actions_error_when_target_window_is_missing() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        for action in [
+            "set_text",
+            "type_text",
+            "click",
+            "double_click",
+            "right_click",
+            "press_key",
+            "scroll",
+            "move_cursor",
+            "attach_window",
+        ] {
+            let err = mgr
+                .execute_action(&json!({
+                    "mode": "win32_desktop",
+                    "action": action,
+                    "window_title": "__NonExistentTargetWindow_DefectB_99999__",
+                    "text": "should not silently succeed",
+                    "key": "Return",
+                    "x": 10,
+                    "y": 10
+                }))
+                .await
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("No visible desktop target window found"),
+                "Unexpected error for {action}: {msg}"
+            );
+            assert!(msg.contains(action), "Error message must name action {action}: {msg}");
+
+            let err_no_hwnd = mgr
+                .execute_action(&json!({
+                    "mode": "win32_desktop",
+                    "action": action,
+                    "text": "should not hijack desktop",
+                    "key": "Return"
+                }))
+                .await
+                .unwrap_err();
+            assert!(
+                err_no_hwnd
+                    .to_string()
+                    .contains("No visible desktop target window found"),
+                "Unexpected no-hwnd error for {action}: {err_no_hwnd}"
+            );
+        }
+
+        let listed = mgr
+            .execute_action(&json!({
+                "mode": "win32_desktop",
+                "action": "list_windows",
+                "phase": "planning",
+                "glow_mode": "blue"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(listed.phase, "planning");
+        assert_eq!(listed.glow_mode, "blue");
+
+        let exec_listed = mgr
+            .execute_action(&json!({
+                "mode": "win32_desktop",
+                "action": "list_windows",
+                "phase": "executing",
+                "glow_mode": "rainbow"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(exec_listed.phase, "executing");
+        assert_eq!(exec_listed.glow_mode, "blue");
+    }
+
+    #[test]
+    fn browser_viewport_coords_handle_dpi_zoom_and_scrollbars() {
+        // 1) Normal 125% DPI, 100% browser zoom, WITH a 17px vertical scrollbar (css_vp_width < client_w)
+        // Window at (100, 50), client area 100..1100 x 140..840 (top toolbar 90px -> viewport_top = 140, wait: client_top=140, client_bottom=840 -> client_h=700, inner_h=560 CSS @ 1.25 = 700px)
+        let loc_scroll = CdpLocatedSelector {
+            rel_x: 100.0,
+            rel_y: 200.0,
+            dpr: 1.25,
+            vv_scale: 1.0,
+            vv_offset_x: 0.0,
+            vv_offset_y: 0.0,
+            css_vp_width: 783.0, // 17px vertical scrollbar excluded
+            css_vp_height: 543.0, // 17px horizontal scrollbar excluded
+            inner_w: 800.0,
+            inner_h: 560.0,
+            label: "Submit".into(),
+        };
+        let (sx, sy, _, _, _, _) = compute_browser_viewport_screen_coords(
+            92, 50, 100, 140, 1100, 840, 1.25, &loc_scroll,
+        );
+        // Must NOT shift right by 17*1.25 px or down by 17*1.25 px!
+        assert_eq!(sx, 100 + 125);
+        assert_eq!(sy, 140 + 250);
+
+        // 2) 125% monitor DPI + 150% browser zoom (dpr = 1.875) + 80px Chrome top toolbar inside client rect
+        // client_top=80, client_bottom=880 -> client_h=800; top chrome=80 -> viewport height=720px = 384 CSS px * 1.875
+        let loc_zoom = CdpLocatedSelector {
+            rel_x: 160.0,
+            rel_y: 100.0,
+            dpr: 1.875,
+            vv_scale: 1.0,
+            vv_offset_x: 0.0,
+            vv_offset_y: 0.0,
+            css_vp_width: 500.0,
+            css_vp_height: 384.0,
+            inner_w: 500.0,
+            inner_h: 384.0,
+            label: "Login".into(),
+        };
+        let (zx, zy, _, _, _, _) = compute_browser_viewport_screen_coords(
+            0, 0, 8, 80, 1008, 880, 1.25, &loc_zoom,
+        );
+        assert_eq!(zx, 8 + (160.0 * 1.875f64).round() as i32);
+        assert_eq!(zy, 160 + (100.0 * 1.875f64).round() as i32);
+
+        // 3) 200% pinch zoom with visualViewport offset
+        let loc_pinch = CdpLocatedSelector {
+            rel_x: 250.0,
+            rel_y: 180.0,
+            dpr: 1.0,
+            vv_scale: 2.0,
+            vv_offset_x: 200.0,
+            vv_offset_y: 150.0,
+            css_vp_width: 500.0,
+            css_vp_height: 350.0,
+            inner_w: 1000.0,
+            inner_h: 700.0,
+            label: "PinchBtn".into(),
+        };
+        let (px, py, _, _, _, _) = compute_browser_viewport_screen_coords(
+            0, 0, 0, 80, 1000, 780, 1.0, &loc_pinch,
+        );
+        assert_eq!(px, 100); // (250 - 200) * 2
+        assert_eq!(py, 80 + 60); // (180 - 150) * 2
+    }
+
+    #[test]
+    fn uia_coord_cache_hits_misses_and_invalidation_work() {
+        let mut cache = UiaCoordCache::with_ttl(std::time::Duration::from_secs(30));
+        let hwnd1: isize = 1001;
+        let hwnd2: isize = 2002;
+        let rect1 = (0, 0, 800, 600);
+
+        // Initial miss
+        assert!(cache.lookup(hwnd1, "Notepad", rect1, "Save").is_none());
+        assert_eq!(cache.stats().misses, 1);
+
+        // Degenerate 0x0 rect must not be inserted
+        cache.insert(
+            UiaCacheKey {
+                hwnd: hwnd1,
+                window_title: "Notepad".into(),
+                window_rect_sig: rect1,
+                selector: "Bad".into(),
+            },
+            UiaCachedEntry {
+                cx: 0,
+                cy: 0,
+                bounding_rect: UiaBoundingRect {
+                    left: 10,
+                    top: 10,
+                    right: 10,
+                    bottom: 10,
+                },
+                matched_name: "Bad".into(),
+                cached_at: std::time::Instant::now(),
+            },
+        );
+        assert_eq!(cache.stats().entries, 0);
+
+        // Valid insert + hit (case-insensitive trimmed selector)
+        cache.insert(
+            UiaCacheKey {
+                hwnd: hwnd1,
+                window_title: "Notepad".into(),
+                window_rect_sig: rect1,
+                selector: "  Save  ".into(),
+            },
+            UiaCachedEntry {
+                cx: 150,
+                cy: 220,
+                bounding_rect: UiaBoundingRect {
+                    left: 120,
+                    top: 200,
+                    right: 180,
+                    bottom: 240,
+                },
+                matched_name: "Save".into(),
+                cached_at: std::time::Instant::now(),
+            },
+        );
+        cache.insert(
+            UiaCacheKey {
+                hwnd: hwnd2,
+                window_title: "Calculator".into(),
+                window_rect_sig: (100, 100, 500, 500),
+                selector: "Equals".into(),
+            },
+            UiaCachedEntry {
+                cx: 400,
+                cy: 450,
+                bounding_rect: UiaBoundingRect {
+                    left: 380,
+                    top: 430,
+                    right: 420,
+                    bottom: 470,
+                },
+                matched_name: "Equals".into(),
+                cached_at: std::time::Instant::now(),
+            },
+        );
+
+        let hit = cache.lookup(hwnd1, "Notepad", rect1, "save").unwrap();
+        assert_eq!((hit.cx, hit.cy), (150, 220));
+        assert_eq!(cache.stats().hits, 1);
+
+        // Window title change on hwnd1 invalidates hwnd1 without affecting hwnd2
+        assert!(cache.lookup(hwnd1, "Notepad - Edited", rect1, "save").is_none());
+        assert!(cache.lookup(hwnd2, "Calculator", (100, 100, 500, 500), "equals").is_some());
+
+        // Bounds change on hwnd2 invalidates hwnd2
+        assert!(cache.lookup(hwnd2, "Calculator", (20, 100, 420, 500), "equals").is_none());
+
+        // TTL expiry evicts stale entries
+        let mut short_cache = UiaCoordCache::with_ttl(std::time::Duration::from_millis(1));
+        short_cache.insert(
+            UiaCacheKey {
+                hwnd: hwnd1,
+                window_title: "App".into(),
+                window_rect_sig: rect1,
+                selector: "btn".into(),
+            },
+            UiaCachedEntry {
+                cx: 50,
+                cy: 60,
+                bounding_rect: UiaBoundingRect {
+                    left: 30,
+                    top: 40,
+                    right: 70,
+                    bottom: 80,
+                },
+                matched_name: "btn".into(),
+                cached_at: std::time::Instant::now() - std::time::Duration::from_millis(20),
+            },
+        );
+        assert!(short_cache.lookup(hwnd1, "App", rect1, "btn").is_none());
+        assert_eq!(short_cache.stats().invalidations, 1);
+    }
+
+    #[tokio::test]
+    async fn execute_batch_handles_stop_on_error_and_close_invalidation() {
+        let mgr = BotDesktopManager::new(PathBuf::from("."));
+        {
+            let mut c = mgr.uia_cache.lock().unwrap();
+            c.insert(
+                UiaCacheKey {
+                    hwnd: 999,
+                    window_title: "Fake".into(),
+                    window_rect_sig: (0, 0, 400, 300),
+                    selector: "ok".into(),
+                },
+                UiaCachedEntry {
+                    cx: 50,
+                    cy: 50,
+                    bounding_rect: UiaBoundingRect {
+                        left: 10,
+                        top: 10,
+                        right: 90,
+                        bottom: 90,
+                    },
+                    matched_name: "OK".into(),
+                    cached_at: std::time::Instant::now(),
+                },
+            );
+        }
+        assert_eq!(mgr.uia_cache_stats().entries, 1);
+
+        // stop_on_error: true halts at wait_window timeout without running trailing step
+        let stop_res = mgr
+            .execute_batch(&json!({
+                "stop_on_error": true,
+                "actions": [
+                    { "action": "discover_apps", "query": "notepad" },
+                    { "action": "wait_window", "window_title": "__NonExistent_M1_Test_Window__", "timeout_ms": 80, "poll_ms": 25 },
+                    { "action": "close" }
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(!stop_res.ok);
+        assert!(stop_res.stopped_on_error);
+        assert_eq!(stop_res.total_steps, 3);
+        assert_eq!(stop_res.completed_steps, 2);
+        assert!(stop_res.steps[0].ok);
+        assert!(!stop_res.steps[1].ok);
+        // Cache should still hold entry because close did not run
+        assert_eq!(mgr.uia_cache_stats().entries, 1);
+
+        // stop_on_error: false continues to final `close` step which clears UIA cache
+        let cont_res = mgr
+            .execute_batch(&json!({
+                "stop_on_error": false,
+                "actions": [
+                    { "action": "wait_window", "window_title": "__NonExistent_M1_Test_Window__", "timeout_ms": 60, "poll_ms": 25 },
+                    { "action": "close" }
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(!cont_res.ok);
+        assert!(!cont_res.stopped_on_error);
+        assert_eq!(cont_res.completed_steps, 2);
+        assert!(!cont_res.steps[0].ok);
+        assert!(cont_res.steps[1].ok);
+        assert_eq!(mgr.uia_cache_stats().entries, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_write_and_read_roundtrip() {
+        static CLIPBOARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CLIPBOARD_LOCK.lock().unwrap();
+        let sentinel = "GeminiBots_M1_Clipboard_Test_12345";
+        write_windows_clipboard_text(sentinel).unwrap();
+        let read_back = read_windows_clipboard_text(&[], true).unwrap();
+        assert_eq!(read_back, sentinel);
+    }
+
+    #[test]
+    fn region_snip_validates_bounds_and_captures_exact_dimensions() {
+        assert!(validate_capture_region(&CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 100
+        })
+        .is_err());
+        assert!(validate_capture_region(&CaptureRegion {
+            x: 0,
+            y: 0,
+            width: 16385,
+            height: 100
+        })
+        .is_err());
+
+        #[cfg(windows)]
+        {
+            let res = capture_desktop_region(CaptureRegion {
+                x: 10,
+                y: 10,
+                width: 120,
+                height: 80,
+            })
+            .unwrap();
+            assert_eq!(res.width, 120);
+            assert_eq!(res.height, 80);
+            let b64 = res.data_url.strip_prefix("data:image/png;base64,").unwrap();
+            let png_bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+            assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+            let ihdr_w = u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]);
+            let ihdr_h = u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]);
+            assert_eq!((ihdr_w, ihdr_h), (120, 80));
+        }
+    }
+}

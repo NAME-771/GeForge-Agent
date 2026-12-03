@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Terms of Service — GeForge Agent</title>
+    <link rel="icon" type="image/png" href="./logo.png" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #0b0e14;
+        --card: #121722;
+        --border: rgba(255, 255, 255, 0.1);
+        --text: #eef2ff;
+        --muted: #9aa5b8;
+        --accent: #3b82f6;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f8fafc;
+          --card: #ffffff;
+          --border: rgba(15, 23, 42, 0.1);
+          --text: #0f172a;
+          --muted: #475569;
+          --accent: #2563eb;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+        padding: 32px 16px 64px;
+      }
+      .wrap {
+        max-width: 780px;
+        margin: 0 auto;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        padding: 32px 28px;
+      }
+      .top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 24px;
+        padding-bottom: 16px;
+        border-bottom: 1px solid var(--border);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        text-decoration: none;
+        color: inherit;
+        font-weight: 700;
+        font-size: 18px;
+      }
+      .brand img {
+        width: 34px;
+        height: 34px;
+        border-radius: 8px;
+      }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      h1 { margin: 0 0 8px; font-size: 28px; }
+      h2 { margin-top: 28px; font-size: 18px; }
+      .meta { color: var(--muted); font-size: 14px; margin-bottom: 20px; }
+      ul { padding-left: 20px; }
+      li { margin-bottom: 8px; }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <div class="top">
+        <a class="brand" href="./">
+          <img src="./logo.png" alt="GeForge Agent logo" />
+          <span>GeForge Agent</span>
+        </a>
+        <div style="display:flex; gap:16px; font-size:14px;">
+          <a href="./">Home</a>
+          <a href="./privacy.html">Privacy Policy</a>
+        </div>
+      </div>
+
+      <h1>Terms of Service</h1>
+      <div class="meta">Effective Date: December 3, 2026 · Application: GeForge Agent</div>
+
+      <h2>1. Acceptance of Terms</h2>
+      <p>
+        By downloading, installing, or running GeForge Agent on Windows, you agree to these Terms of Service.
+      </p>
+
+      <h2>2. Local Execution &amp; Tool Approvals</h2>
+      <ul>
+        <li>GeForge Agent defaults to <strong>Ask Every Time</strong> permission mode for filesystem, terminal, browser, and MCP actions.</li>
+        <li>You are responsible for reviewing commands, diffs, and external actions before approving or switching to autonomous modes.</li>
+      </ul>
+
+      <h2>3. API Keys &amp; Third-Party Services</h2>
+      <p>
+        If you connect external API providers (OpenRouter, Groq, Cerebras, SambaNova, Google Gemini, Roblox Studio MCP, GitHub, etc.), your usage must comply with those providers' terms and rate limits.
+      </p>
+
+      <h2>4. Disclaimer of Warranty</h2>
+      <p>
+        GeForge Agent is provided "as is" without warranties of any kind. Always maintain backups or Git version control for important project files.
+      </p>
+    </main>
+  </body>
+</html>

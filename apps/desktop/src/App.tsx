@@ -1,0 +1,7182 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  ArrowUp,
+  BarChart3,
+  BookmarkPlus,
+  Bot,
+  CalendarClock,
+  ChevronDown,
+  Code2,
+  Cpu,
+  Crop,
+  Download,
+  ExternalLink,
+  FileDown,
+  Film,
+  FolderGit2,
+  FolderOpen,
+  Gauge,
+  GitBranch,
+  GitMerge,
+  Globe,
+  History,
+  Image as ImageIcon,
+  Lock,
+  MessageSquarePlus,
+  Mic,
+  MicOff,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Paperclip,
+  Plus,
+  Puzzle,
+  RotateCw,
+  Scale,
+  Search,
+  Settings,
+  Shield,
+  ShieldOff,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Trash2,
+  Users,
+  Volume2,
+  VolumeX,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  APP_VERSION,
+  checkForUpdateUnified,
+  detectRuntimeConnection,
+  formatModelDisplayName,
+  getPetWindowVisible,
+  isTauriEnvironment,
+  openExternalUrl,
+  prepareSidecarForRestartOrUpdate,
+  relaunchAfterUpdate,
+  RuntimeApiClient,
+  setPetWindowVisible,
+  type ActionFrameItem,
+  type ApprovalDecisionScope,
+  type ApprovalRequestPayload,
+  type BotComputerState,
+  type BotProfile,
+  type ChatMessage,
+  type CloudAccountInfo,
+  type CompareCandidateSpec,
+  type CompareRunsResponse,
+  type ContextBreakdown,
+  type DesktopWindowInfo,
+  type ExecutionMode,
+  type ExternalEditItem,
+  type FolderTreeNode,
+  type ModelMetadata,
+  type PermissionProfile,
+  type ProviderConfig,
+  type QueuedRunInfo,
+  type RunEvent,
+  type RunUsageMetrics,
+  type SaveSkillPayload,
+  type SearchCitation,
+  type SubmitUserChoicePayload,
+  type UndoRunResult,
+  type UpdateCheckInfo,
+  type UserChoiceRequestPayload,
+  type WorkerReportItem,
+  type WorkspacePromptCommand,
+  type WorktreeInfo,
+} from './lib/runtime';
+import { buildSafeResearchExportHtml } from './lib/exportHtml';
+import { collectWorkspacePaths, scanContentForRisks } from './lib/safetyGuard';
+import {
+  playVoiceDataUrl,
+  startVoiceCapture,
+  stopActiveAudio,
+  type ActiveVoiceCapture,
+} from './lib/voiceRecorder';
+import { BotDesktopPanel } from './components/BotDesktopPanel';
+import { BrowserDockBar, type PendingBrowserHandover } from './components/BrowserDockBar';
+import { ActionFilmstripDrawer, mergeFilmstripFrames } from './components/ActionFilmstripDrawer';
+import { ChatMinimapRail } from './components/ChatMinimapRail';
+import { renderSafeMarkdown, splitContextAndBotMentions } from './lib/markdown';
+import { ApprovalCard } from './components/ApprovalCard';
+import { UserChoiceCard } from './components/UserChoiceCard';
+import { FolderTreeViewer } from './components/FolderTreeViewer';
+import { ActivityVisualizer } from './components/ActivityVisualizer';
+import { ThinkingDrawer, type ThinkingStepTelemetry } from './components/ThinkingDrawer';
+import { LivePlanAndSubagents, type PlanStepItem, type SubagentLaneItem } from './components/LivePlanAndSubagents';
+import { AnalyticsView } from './components/AnalyticsView';
+import { CheckpointsDrawer } from './components/CheckpointsDrawer';
+import { CompareArenaView } from './components/CompareArenaView';
+import { RegionSnipOverlay } from './components/RegionSnipOverlay';
+import { SaveSkillModal } from './components/SaveSkillModal';
+import {
+  GeminiBot3D,
+  getDefaultAvatarForBot,
+  normalizeBotFinish,
+  type BotAvatarConfig,
+  type BotMood,
+} from './components/GeminiBot3D';
+import { BotStudioView } from './components/BotStudioView';
+import { GoogleAuthModal, type GoogleAuthStatus } from './components/GoogleAuthModal';
+import { ModelsStudioView, type ModelPreference, type ReasoningEffort } from './components/ModelsStudioView';
+import { WorkspaceCodePanel, type ChangedFileEntry } from './components/WorkspaceCodePanel';
+import type { WorkbenchTabId } from './components/WorkbenchToolsDrawer';
+import { ExtensionsView, SchedulesView } from './components/SecondaryViews';
+import { SettingsView } from './components/SettingsView';
+import { StudioSelect } from './components/StudioSelect';
+import { ProjectFolderModal } from './components/ProjectFolderModal';
+import { WindowTitleBar } from './components/WindowTitleBar';
+
+type ActiveView =
+  | 'chat'
+  | 'bots'
+  | 'models'
+  | 'extensions'
+  | 'schedules'
+  | 'analytics'
+  | 'compare'
+  | 'settings';
+
+export type ConvRunStatusState =
+  | 'idle'
+  | 'running'
+  | 'waiting'
+  | 'waiting_handover'
+  | 'waiting_choice'
+  | 'queued'
+  | 'error';
+
+export interface ConvRunStatusEntry {
+  state: ConvRunStatusState;
+  text: string;
+}
+
+interface DraftAttachment {
+  name: string;
+  size: number;
+  content: string;
+  kind: 'image' | 'file';
+  mime_type: string;
+}
+
+const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
+const EMPTY_MESSAGES: ChatMessage[] = [];
+const EMPTY_EVENTS: RunEvent[] = [];
+const EMPTY_PLANS: PlanStepItem[] = [];
+const EMPTY_SUBAGENTS: SubagentLaneItem[] = [];
+const EMPTY_CHANGED_FILES: Record<string, ChangedFileEntry> = {};
+const EMPTY_QUEUE: QueuedRunInfo[] = [];
+const EMPTY_FILMSTRIP: ActionFrameItem[] = [];
+const EMPTY_LOADED_SKILLS: { skills: string[]; bytes: number } = { skills: [], bytes: 0 };
+
+const SLASH_COMMANDS = [
+  { cmd: '/plan', title: 'Plan Mode', desc: 'Switch to Plan Only (no edits, structured step plan)' },
+  { cmd: '/goal', title: 'Goal Mode', desc: 'Autonomous multi-step goal loop with live checklist & verification' },
+  { cmd: '/boost', title: 'Boost Mode', desc: 'Extended deep reasoning, edge-case audit, and full verification' },
+  { cmd: '/teamwork', title: 'Teamwork Mode', desc: 'Ping & assign specialized Studio bots and collect their reports' },
+  { cmd: '/swarm', title: 'Swarm Mode', desc: 'Launch parallel worker lanes simultaneously and synthesize findings' },
+  { cmd: '/verify', title: 'Auto-Verify', desc: 'Automatically verify layout, console/network errors, and tests after edits' },
+  { cmd: '/council', title: 'Council Debate', desc: 'Multi-bot peer debate rounds with synthesized final verdict' },
+  { cmd: '/nightshift', title: 'Nightshift Mode', desc: 'Extended autonomous unattended verification sweep' },
+  { cmd: '/browser', title: 'Browser Mode', desc: 'Launch Playwright web automation & DOM inspection workflow' },
+  { cmd: '/computer', title: 'Bot Computer', desc: 'Enable real-desktop Computer Use (Blue glow & real OS cursor)' },
+  { cmd: '/compare', title: 'Compare Models A/B', desc: 'Run prompt side-by-side across two models in A/B Arena' },
+  { cmd: '/learn', title: 'Learn Memory', desc: 'Save a persistent rule to Memory Brain (e.g. /learn Always run tests)' },
+  { cmd: '/execute', title: 'Execute Mode', desc: 'Switch execution mode back to Execute' },
+  { cmd: '/full', title: 'Full Access', desc: 'Grant Full Access permission profile immediately' },
+  { cmd: '/auto', title: 'Auto Approve', desc: 'Grant Auto Approve permission profile immediately' },
+  { cmd: '/ask', title: 'Ask Every Time', desc: 'Require explicit approval before tool mutations' },
+];
+
+const OFFICE_ARCHIVE_EXT_RE = /\.(xlsx|xls|ods|pdf|docx|zip)$/i;
+const OFFICE_ARCHIVE_MIMES = new Set([
+  'application/pdf',
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel',
+  'application/vnd.oasis.opendocument.spreadsheet',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+]);
+
+export function isOfficeOrArchiveFile(file: { name: string; type?: string }): boolean {
+  if (OFFICE_ARCHIVE_EXT_RE.test(file.name || '')) return true;
+  const mime = (file.type || '').toLowerCase().trim();
+  return Boolean(mime && OFFICE_ARCHIVE_MIMES.has(mime));
+}
+
+const KNOWN_SLASH_SET = new Set([
+  '/plan',
+  '/goal',
+  '/browser',
+  '/boost',
+  '/teamwork',
+  '/swarm',
+  '/verify',
+  '/council',
+  '/nightshift',
+  '/computer',
+  '/execute',
+  '/full',
+  '/auto',
+  '/ask',
+]);
+
+export interface SlashParseDefaults {
+  executionMode: ExecutionMode;
+  permissionProfile: PermissionProfile;
+  goalMode: boolean;
+  boostMode: boolean;
+  teamworkMode: boolean;
+  swarmMode: boolean;
+  councilMode: boolean;
+  nightshiftMode: boolean;
+  browserMode: boolean;
+  computerMode: boolean;
+  autoVerify: boolean;
+}
+
+export interface ParsedSlashModesResult extends SlashParseDefaults {
+  matchedTokens: string[];
+  cleanedPrompt: string;
+}
+
+export function parseComposerSlashModes(
+  rawText: string,
+  defaults: SlashParseDefaults,
+): ParsedSlashModesResult {
+  const out: ParsedSlashModesResult = {
+    ...defaults,
+    matchedTokens: [],
+    cleanedPrompt: rawText.trim(),
+  };
+  let sawPlan = false;
+  let sawExecuteFlag = false;
+
+  const keptLines: string[] = [];
+  for (const line of rawText.split(/\r?\n/)) {
+    const keptWords: string[] = [];
+    for (const tok of line.split(/\s+/)) {
+      if (!tok) continue;
+      const lower = tok.toLowerCase();
+      if (KNOWN_SLASH_SET.has(lower)) {
+        out.matchedTokens.push(lower);
+        if (lower === '/plan') {
+          sawPlan = true;
+          out.executionMode = 'plan_only';
+          out.goalMode = false;
+        } else if (lower === '/execute') {
+          sawExecuteFlag = true;
+          out.executionMode = 'execute';
+        } else if (lower === '/goal') {
+          sawExecuteFlag = true;
+          out.goalMode = true;
+        } else if (lower === '/boost') {
+          sawExecuteFlag = true;
+          out.boostMode = true;
+        } else if (lower === '/teamwork') {
+          sawExecuteFlag = true;
+          out.teamworkMode = true;
+        } else if (lower === '/swarm') {
+          sawExecuteFlag = true;
+          out.swarmMode = true;
+        } else if (lower === '/council') {
+          sawExecuteFlag = true;
+          out.councilMode = true;
+        } else if (lower === '/nightshift') {
+          sawExecuteFlag = true;
+          out.nightshiftMode = true;
+        } else if (lower === '/browser') {
+          sawExecuteFlag = true;
+          out.browserMode = true;
+        } else if (lower === '/computer') {
+          sawExecuteFlag = true;
+          out.computerMode = true;
+        } else if (lower === '/verify') {
+          out.autoVerify = true;
+        } else if (lower === '/full') {
+          out.permissionProfile = 'full_access';
+        } else if (lower === '/auto') {
+          out.permissionProfile = 'auto_approve';
+        } else if (lower === '/ask') {
+          out.permissionProfile = 'ask_every_time';
+        }
+      } else {
+        keptWords.push(tok);
+      }
+    }
+    if (keptWords.length > 0) {
+      keptLines.push(keptWords.join(' '));
+    }
+  }
+
+  if (sawPlan) {
+    out.executionMode = 'plan_only';
+    out.goalMode = false;
+  } else if (sawExecuteFlag) {
+    out.executionMode = 'execute';
+  }
+  out.cleanedPrompt = keptLines.join('\n').trim();
+  return out;
+}
+
+export type PaletteItemKind = 'slash' | 'skill' | 'bot' | 'context' | 'file';
+
+export interface ComposerPaletteItem {
+  kind: PaletteItemKind;
+  key: string;
+  label: string;
+  subtitle: string;
+}
+
+const CONTEXT_SHORTCUTS: { token: string; subtitle: string }[] = [
+  { token: '@errors', subtitle: 'Attach latest terminal/runtime/browser errors' },
+  { token: '@git', subtitle: 'Attach current git branch, status & diff summary' },
+  { token: '@port', subtitle: 'Attach listening OS TCP ports & preview servers' },
+  { token: '@file', subtitle: 'Attach a workspace file path (@file path/to/file)' },
+  { token: '@browser', subtitle: 'Attach live browser console/network errors & active URL' },
+];
+
+export function buildSlashPaletteItems(params: {
+  draft: string;
+  workspacePrompts: WorkspacePromptCommand[];
+}): { token: string; items: ComposerPaletteItem[] } | null {
+  const slashMatch = params.draft.match(/(?:^|\s)(\/[a-z0-9_:-]*)$/i);
+  if (!slashMatch) return null;
+  const q = slashMatch[1].toLowerCase();
+  const builtinItems: ComposerPaletteItem[] = SLASH_COMMANDS
+    .filter((c) => c.cmd.startsWith(q))
+    .map((c) => ({
+      kind: 'slash',
+      key: c.cmd,
+      label: c.cmd,
+      subtitle: c.desc,
+    }));
+  const seen = new Set(builtinItems.map((i) => i.label.toLowerCase()));
+  const customItems: ComposerPaletteItem[] = params.workspacePrompts
+    .map((p) => ({
+      cmd: `/${p.slug}`,
+      desc: p.argument_hint ? `${p.description} — ${p.argument_hint}` : p.description,
+      slug: p.slug,
+    }))
+    .filter((p) => !seen.has(p.cmd.toLowerCase()) && p.cmd.toLowerCase().startsWith(q))
+    .map((p) => ({
+      kind: 'slash',
+      key: `prompt:${p.slug}`,
+      label: p.cmd,
+      subtitle: p.desc,
+    }));
+  return { token: slashMatch[1], items: [...builtinItems, ...customItems] };
+}
+
+export function buildMentionPaletteItems(params: {
+  draft: string;
+  bots: Pick<BotProfile, 'id' | 'name' | 'role'>[];
+  installedSkills: { name: string; description: string; source_scope: string }[];
+  workspaceTree: FolderTreeNode | null;
+}): { token: string; items: ComposerPaletteItem[] } {
+  const { draft, bots, installedSkills, workspaceTree } = params;
+
+  const fileArgMatch = draft.match(/(?:^|\s)(@file\s+([^\s@]*))$/i);
+  if (fileArgMatch) {
+    const q = (fileArgMatch[2] || '').toLowerCase();
+    const allPaths = Array.from(collectWorkspacePaths(workspaceTree)).sort();
+    const fileItems: ComposerPaletteItem[] = allPaths
+      .filter((p) => !q || p.toLowerCase().includes(q))
+      .slice(0, 20)
+      .map((p) => ({
+        kind: 'file',
+        key: `file:${p}`,
+        label: `@file ${p}`,
+        subtitle: 'Workspace file reference',
+      }));
+    return { token: fileArgMatch[1], items: fileItems };
+  }
+
+  const mentionMatch = draft.match(/(?:^|\s)(@[a-z0-9_./\\-]*)$/i);
+  if (!mentionMatch) {
+    return { token: '', items: [] };
+  }
+
+  const q = mentionMatch[1].slice(1).toLowerCase();
+  const botItems: ComposerPaletteItem[] = bots
+    .filter((b) => b.name.toLowerCase().includes(q))
+    .map((b) => ({
+      kind: 'bot',
+      key: `bot:${b.id}`,
+      label: `@${b.name}`,
+      subtitle: `Bot (${b.role})`,
+    }));
+  const skillItems: ComposerPaletteItem[] = installedSkills
+    .filter((s) => s.name.toLowerCase().includes(q))
+    .map((s) => ({
+      kind: 'skill',
+      key: `skill:${s.name}`,
+      label: `@${s.name}`,
+      subtitle: `Installed skill (${s.source_scope}): ${s.description}`,
+    }));
+  const contextItems: ComposerPaletteItem[] = CONTEXT_SHORTCUTS.filter((c) =>
+    c.token.slice(1).toLowerCase().includes(q),
+  ).map((c) => ({
+    kind: 'context',
+    key: `ctx:${c.token}`,
+    label: c.token,
+    subtitle: c.subtitle,
+  }));
+
+  const fileItems: ComposerPaletteItem[] =
+    q.length > 0
+      ? Array.from(collectWorkspacePaths(workspaceTree))
+          .filter((p) => p.toLowerCase().includes(q))
+          .slice(0, 10)
+          .map((p) => ({
+            kind: 'file',
+            key: `file:${p}`,
+            label: `@file ${p}`,
+            subtitle: 'Workspace file reference',
+          }))
+      : [];
+
+  // Bare `@`: keep Studio bots & active @skills FIRST inside top 20 ahead of @errors/@git/@port/@file
+  if (q === '') {
+    const maxPrimary = contextItems.length > 0 ? Math.max(12, 20 - contextItems.length) : 20;
+    const primary = [...botItems, ...skillItems].slice(0, maxPrimary);
+    return {
+      token: mentionMatch[1],
+      items: [...primary, ...contextItems].slice(0, 20),
+    };
+  }
+
+  return {
+    token: mentionMatch[1],
+    items: [...botItems, ...skillItems, ...contextItems, ...fileItems].slice(0, 20),
+  };
+}
+
+export function computeReplayCutoffSeq(params: {
+  lastLoadedMsg?: ChatMessage;
+  runObj?: { partial_response?: string; last_seq?: number } | null;
+  knownSeq?: number;
+}): { reuseTrailingAssistant: boolean; replayCutoffSeq: number } {
+  const { lastLoadedMsg, runObj, knownSeq = 0 } = params;
+  const partial = String(runObj?.partial_response || '');
+  const reuseTrailingAssistant = Boolean(
+    lastLoadedMsg &&
+      lastLoadedMsg.role === 'assistant' &&
+      partial.length > 0 &&
+      lastLoadedMsg.content === partial,
+  );
+  if (!reuseTrailingAssistant) {
+    return { reuseTrailingAssistant: false, replayCutoffSeq: 0 };
+  }
+  const serverSeq = Number(runObj?.last_seq ?? knownSeq ?? 0);
+  return {
+    reuseTrailingAssistant: true,
+    replayCutoffSeq: Number.isFinite(serverSeq) && serverSeq > 0 ? serverSeq : 0,
+  };
+}
+
+export function clampSplitDimension(
+  rawPx: number,
+  containerPx: number,
+  minPanelPx = 320,
+  minChatPx = 340,
+): number {
+  if (!Number.isFinite(containerPx) || containerPx <= 0) {
+    return Math.max(minPanelPx, Math.round(rawPx));
+  }
+  const maxAllowed = Math.max(minPanelPx, containerPx - minChatPx);
+  return Math.round(Math.min(maxAllowed, Math.max(minPanelPx, rawPx)));
+}
+
+export function resolveBackgroundRunStatus(opts: {
+  hasPendingHandover: boolean;
+  hasPendingChoice: boolean;
+  hasPendingApproval: boolean;
+}): 'waiting_handover' | 'waiting_choice' | 'waiting_approval' | 'running' {
+  if (opts.hasPendingHandover) return 'waiting_handover';
+  if (opts.hasPendingChoice) return 'waiting_choice';
+  if (opts.hasPendingApproval) return 'waiting_approval';
+  return 'running';
+}
+
+export function App() {
+  const [client, setClient] = useState<RuntimeApiClient | null>(null);
+  const [view, setView] = useState<ActiveView>('chat');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [rightToolsOpen, setRightToolsOpen] = useState(false);
+  const [fontMode, setFontMode] = useState<'sans' | 'serif' | 'mono'>('sans');
+  const [fontSize, setFontSize] = useState<string>('14px');
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  const [providers, setProviders] = useState<ProviderConfig[]>([]);
+  const [models, setModels] = useState<ModelMetadata[]>([]);
+  const [modelPrefs, setModelPrefs] = useState<Record<string, ModelPreference>>({});
+  const [showModelPopover, setShowModelPopover] = useState(false);
+  const modelPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const [bots, setBots] = useState<BotProfile[]>([]);
+  const [avatarMap, setAvatarMap] = useState<Record<string, BotAvatarConfig>>({});
+  const [googleAuthStatus, setGoogleAuthStatus] = useState<GoogleAuthStatus | null>(null);
+  const [cloudAccount, setCloudAccount] = useState<CloudAccountInfo | null>(null);
+  const [showGoogleAuthModal, setShowGoogleAuthModal] = useState(false);
+  const [sidebarAvatarFailed, setSidebarAvatarFailed] = useState(false);
+
+  const [conversations, setConversations] = useState<any[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string>('conv_default');
+  const [messagesByConv, setMessagesByConv] = useState<Record<string, ChatMessage[]>>({});
+  const [draftByConv, setDraftByConv] = useState<Record<string, string>>({});
+  const [attachmentsByConv, setAttachmentsByConv] = useState<Record<string, DraftAttachment[]>>({});
+
+  const [workspaceRoot, setWorkspaceRoot] = useState<string | null>(null);
+  const [recentWorkspaces, setRecentWorkspaces] = useState<{ id?: string; name?: string; root_path: string }[]>([]);
+  const [showProjectModal, setShowProjectModal] = useState(false);
+  const [workspaceTree, setWorkspaceTree] = useState<FolderTreeNode | null>(null);
+  const [codePanelOpen, setCodePanelOpen] = useState(false);
+  const [activeCodeFile, setActiveCodeFile] = useState<string | null>(null);
+  const [changedFilesByConv, setChangedFilesByConv] = useState<
+    Record<string, Record<string, ChangedFileEntry>>
+  >({});
+  const [aiHighlightRange, setAiHighlightRange] = useState<{ start: number; end: number } | null>(null);
+
+  const [selectedBotId, setSelectedBotId] = useState<string>('bot_koordinator');
+  const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini_studio');
+  const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-ultra');
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => {
+    const saved = localStorage.getItem('gemini_bots_reasoning_effort');
+    return saved === 'medium' || saved === 'high' || saved === 'adaptive' ? saved : 'low';
+  });
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('execute');
+  const [permissionProfile, setPermissionProfile] = useState<PermissionProfile>('ask_every_time');
+
+  const [globalSystemPrompt, setGlobalSystemPrompt] = useState('');
+  const [workspaceSystemPrompt, setWorkspaceSystemPrompt] = useState('');
+  const [workspaceRulesText, setWorkspaceRulesText] = useState('');
+  const [workspaceRulesLoaded, setWorkspaceRulesLoaded] = useState(false);
+  const [workspacePrompts, setWorkspacePrompts] = useState<WorkspacePromptCommand[]>([]);
+  const [rulesRefreshNonce, setRulesRefreshNonce] = useState(0);
+
+  const [activeRunIdByConv, setActiveRunIdByConv] = useState<Record<string, string | null>>({});
+  const [lastRunIdByConv, setLastRunIdByConv] = useState<Record<string, string | null>>({});
+  const [lastEditRunIdByConv, setLastEditRunIdByConv] = useState<Record<string, string | null>>({});
+  const [runStatusByConv, setRunStatusByConv] = useState<Record<string, ConvRunStatusEntry>>({});
+  const [eventsByConv, setEventsByConv] = useState<Record<string, RunEvent[]>>({});
+  const [plansByConv, setPlansByConv] = useState<Record<string, PlanStepItem[]>>({});
+  const [subagentsByConv, setSubagentsByConv] = useState<Record<string, SubagentLaneItem[]>>({});
+  const [pendingApprovalByConv, setPendingApprovalByConv] = useState<
+    Record<string, ApprovalRequestPayload | null>
+  >({});
+  const [pendingHandoverByConv, setPendingHandoverByConv] = useState<
+    Record<string, PendingBrowserHandover | null>
+  >({});
+  const [pendingChoiceByConv, setPendingChoiceByConv] = useState<
+    Record<string, UserChoiceRequestPayload | null>
+  >({});
+  const [choiceBusy, setChoiceBusy] = useState(false);
+  const [queuedRunsByConv, setQueuedRunsByConv] = useState<Record<string, QueuedRunInfo[]>>({});
+  const [filmstripByConv, setFilmstripByConv] = useState<Record<string, ActionFrameItem[]>>({});
+  const [loadedSkillsByConv, setLoadedSkillsByConv] = useState<
+    Record<string, { skills: string[]; bytes: number }>
+  >({});
+  const [verdictsByConv, setVerdictsByConv] = useState<Record<string, string | null>>({});
+  const [councilModeByConv, setCouncilModeByConv] = useState<Record<string, boolean>>({});
+  const [failedTermByConv, setFailedTermByConv] = useState<
+    Record<string, { exitCode: number; command: string; output: string } | null>
+  >({});
+  const [justFinishedHappy, setJustFinishedHappy] = useState(false);
+
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showContextModal, setShowContextModal] = useState(false);
+  const [contextBreakdown, setContextBreakdown] = useState<ContextBreakdown | null>(null);
+  const [isComposingIme, setIsComposingIme] = useState(false);
+  const [dragOverComposer, setDragOverComposer] = useState(false);
+
+  const [chatFilter, setChatFilter] = useState<'active' | 'archived'>('active');
+  const [confirmDeleteConv, setConfirmDeleteConv] = useState<{ id: string; title: string } | null>(null);
+  const [botComputerState, setBotComputerState] = useState<BotComputerState | null>(null);
+  const [botDesktopBusy, setBotDesktopBusy] = useState(false);
+  const [petVisible, setPetVisible] = useState(false);
+  const [goalMode, setGoalMode] = useState(false);
+  const [boostMode, setBoostMode] = useState(false);
+  const [teamworkMode, setTeamworkMode] = useState(false);
+  const [swarmMode, setSwarmMode] = useState(false);
+  const [councilMode, setCouncilMode] = useState(false);
+  const [nightshiftMode, setNightshiftMode] = useState(false);
+  const [browserMode, setBrowserMode] = useState(false);
+  const [computerMode, setComputerMode] = useState(false);
+
+  // Wave 2: Browser Dock, Auto-Verify, Action Filmstrip, Resizable Split Workbench
+  const [browserDockOpen, setBrowserDockOpen] = useState(false);
+  const [selectedBrowserProfileId, setSelectedBrowserProfileId] = useState<string>('prof_work');
+  const [autoVerify, setAutoVerify] = useState<boolean>(false);
+  const [filmstripOpen, setFilmstripOpen] = useState<boolean>(false);
+  const [previewDefaultUrl, setPreviewDefaultUrl] = useState<string | null>(null);
+
+  const [codePanelWidth, setCodePanelWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('gemini_bots_code_panel_width') || 0);
+      return Number.isFinite(saved) && saved >= 320 ? saved : 500;
+    } catch {
+      return 500;
+    }
+  });
+  const [codePanelHeight, setCodePanelHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('gemini_bots_code_panel_height') || 0);
+      return Number.isFinite(saved) && saved >= 180 ? saved : 300;
+    } catch {
+      return 300;
+    }
+  });
+  const [isResizingSplit, setIsResizingSplit] = useState(false);
+  const workspaceSplitRef = useRef<HTMLDivElement | null>(null);
+
+  // v0.9.0 Auto-Updater, Privacy Blur, Command Palette, Window Snap, Context Trim, Export & Background Run Sync
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [privacyBlur, setPrivacyBlur] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteQuery, setCommandPaletteQuery] = useState('');
+  const [commandPaletteIdx, setCommandPaletteIdx] = useState(0);
+  const commandPaletteInputRef = useRef<HTMLInputElement | null>(null);
+  const [requestedCodeTab, setRequestedCodeTab] = useState<'code' | 'diff' | 'preview' | 'tools' | null>(null);
+  const [requestedToolsTab, setRequestedToolsTab] = useState<WorkbenchTabId | null>(null);
+  const [codeTabNonce, setCodeTabNonce] = useState(0);
+  const [codeRefreshNonce, setCodeRefreshNonce] = useState(0);
+  const handleRequestedCodeTabConsumed = useMemo(
+    () => () => {
+      setRequestedCodeTab(null);
+      setRequestedToolsTab(null);
+    },
+    [],
+  );
+  const [windowSnapOpen, setWindowSnapOpen] = useState(false);
+  const [windowSnapLoading, setWindowSnapLoading] = useState(false);
+  const [desktopWindows, setDesktopWindows] = useState<DesktopWindowInfo[]>([]);
+  const windowSnapRef = useRef<HTMLDivElement | null>(null);
+  const [exportStatusMsg, setExportStatusMsg] = useState('');
+  const [trimBusy, setTrimBusy] = useState(false);
+  const [bgNotifications, setBgNotifications] = useState<
+    {
+      convId: string;
+      title: string;
+      status: 'completed' | 'failed' | 'waiting_approval' | 'waiting_handover' | 'waiting_choice';
+      preview?: string;
+    }[]
+  >([]);
+  const [convBadgeMap, setConvBadgeMap] = useState<
+    Record<
+      string,
+      'running' | 'waiting_approval' | 'waiting_handover' | 'waiting_choice' | 'queued' | 'completed' | 'failed'
+    >
+  >({});
+  const backgroundRunsRef = useRef<
+    Map<string, { runId: string; convId: string; title: string; status: string }>
+  >(new Map());
+  const activeRunIdRef = useRef<string | null>(null);
+  const activeRunIdByConvRef = useRef<Record<string, string | null>>({});
+  const messagesByConvRef = useRef<Record<string, ChatMessage[]>>({});
+  const changedFilesByConvRef = useRef<Record<string, Record<string, ChangedFileEntry>>>({});
+  const workspaceRootRef = useRef<string | null>(workspaceRoot);
+  workspaceRootRef.current = workspaceRoot;
+  const queuedRunsByConvRef = useRef<Record<string, QueuedRunInfo[]>>({});
+  const pendingApprovalByConvRef = useRef<Record<string, ApprovalRequestPayload | null>>({});
+  const pendingHandoverByConvRef = useRef<Record<string, PendingBrowserHandover | null>>({});
+  const pendingChoiceByConvRef = useRef<Record<string, UserChoiceRequestPayload | null>>({});
+  const [installedSkills, setInstalledSkills] = useState<
+    { id: string; name: string; description: string; source_scope: string; active_winner: boolean }[]
+  >([]);
+  const [paletteIndex, setPaletteIndex] = useState(0);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const newChatInFlightRef = useRef(false);
+
+  const [voiceModel, setVoiceModel] = useState('heygen/heygen-voice-1-turbo');
+  const [voiceName, setVoiceName] = useState('nadine');
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [speakingError, setSpeakingError] = useState<{ msgId: string; error: string } | null>(null);
+
+  // M2-M4 Feature States (Telemetry, Compare Arena, Save Skill, Worktrees, Region Snip, Checkpoints, External Edits)
+  const [runTelemetryByMsgId, setRunTelemetryByMsgId] = useState<
+    Record<
+      string,
+      {
+        startedAtMs?: number;
+        modelId?: string | null;
+        reasoningEffort?: string | null;
+        adaptiveMode?: boolean;
+        tokensPerSec?: number | null;
+        ttftMs?: number | null;
+        thinkingMs?: number | null;
+        llmMs?: number | null;
+        toolMs?: number | null;
+        totalMs?: number | null;
+        usage?: RunUsageMetrics | null;
+        steps: ThinkingStepTelemetry[];
+      }
+    >
+  >({});
+
+  const [comparePrompt, setComparePrompt] = useState('');
+  const [compareArena, setCompareArena] = useState<CompareRunsResponse | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState('');
+  const [compareApplyingWinner, setCompareApplyingWinner] = useState<'a' | 'b' | null>(null);
+  const [compareAppliedNotice, setCompareAppliedNotice] = useState('');
+  const [compareCandidateA, setCompareCandidateA] = useState<CompareCandidateSpec>({
+    provider_id: 'gemini_studio',
+    model_id: 'gemini-4-ultra',
+    reasoning_effort: 'low',
+  });
+  const [compareCandidateB, setCompareCandidateB] = useState<CompareCandidateSpec>({
+    provider_id: 'gemini_studio',
+    model_id: 'gemini-4-neon',
+    reasoning_effort: 'high',
+  });
+
+  const [saveSkillModalOpen, setSaveSkillModalOpen] = useState(false);
+  const [isolateWorktreeByConv, setIsolateWorktreeByConv] = useState<Record<string, boolean>>({});
+  const [worktrees, setWorktrees] = useState<WorktreeInfo[]>([]);
+  const [worktreeBusy, setWorktreeBusy] = useState<string | null>(null);
+  const [worktreeNotice, setWorktreeNotice] = useState('');
+
+  const [regionSnipOpen, setRegionSnipOpen] = useState(false);
+  const [checkpointsOpen, setCheckpointsOpen] = useState(false);
+  const [externalEdits, setExternalEdits] = useState<ExternalEditItem[]>([]);
+
+  const sseUnsubsByConvRef = useRef<Map<string, () => void>>(new Map());
+  const sseRunIdByConvRef = useRef<Map<string, string>>(new Map());
+  const lastSeqByRunRef = useRef<Map<string, number>>(new Map());
+  const streamMsgIdByRunRef = useRef<Map<string, string>>(new Map());
+  const queuedUserMsgByRunRef = useRef<Map<string, ChatMessage>>(new Map());
+  const clientRef = useRef<RuntimeApiClient | null>(null);
+  const activeConvIdRef = useRef<string>('conv_default');
+  const convSelectionSeqRef = useRef<number>(0);
+  const speakReqIdRef = useRef<number>(0);
+  const conversationsRef = useRef<any[]>([]);
+  const selectConversationRef = useRef<(conv: any) => Promise<void>>(async () => {});
+  const unpersistedConvsRef = useRef<Map<string, any>>(new Map());
+  const pendingSendConvIdsRef = useRef<Set<string>>(new Set());
+  const inFlightCreateRunRef = useRef<Record<string, Promise<void>>>({});
+  const [sendingConvIdState, setSendingConvIdState] = useState<string | null>(null);
+  const happyTimerRef = useRef<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeCaptureRef = useRef<ActiveVoiceCapture | null>(null);
+  const voiceModelRef = useRef('heygen/heygen-voice-1-turbo');
+  const voiceNameRef = useRef('nadine');
+
+  const messages = useMemo(
+    () => messagesByConv[activeConvId] ?? EMPTY_MESSAGES,
+    [messagesByConv, activeConvId],
+  );
+  const activeRunId = activeRunIdByConv[activeConvId] ?? null;
+  const lastRunId = lastRunIdByConv[activeConvId] ?? null;
+  const lastEditRunId = lastEditRunIdByConv[activeConvId] ?? null;
+  const runEvents = useMemo(
+    () => eventsByConv[activeConvId] ?? EMPTY_EVENTS,
+    [eventsByConv, activeConvId],
+  );
+  const livePlanSteps = useMemo(
+    () => plansByConv[activeConvId] ?? EMPTY_PLANS,
+    [plansByConv, activeConvId],
+  );
+  const liveSubagents = useMemo(
+    () => subagentsByConv[activeConvId] ?? EMPTY_SUBAGENTS,
+    [subagentsByConv, activeConvId],
+  );
+  const changedFiles = useMemo(
+    () => changedFilesByConv[activeConvId] ?? EMPTY_CHANGED_FILES,
+    [changedFilesByConv, activeConvId],
+  );
+  const pendingApproval = pendingApprovalByConv[activeConvId] ?? null;
+  const pendingHandover = pendingHandoverByConv[activeConvId] ?? null;
+  const pendingChoice = pendingChoiceByConv[activeConvId] ?? null;
+  const queuedRuns = useMemo(
+    () => queuedRunsByConv[activeConvId] ?? EMPTY_QUEUE,
+    [queuedRunsByConv, activeConvId],
+  );
+  const filmstripFrames = useMemo(
+    () => filmstripByConv[activeConvId] ?? EMPTY_FILMSTRIP,
+    [filmstripByConv, activeConvId],
+  );
+  const loadedSkillsInfo = loadedSkillsByConv[activeConvId] ?? EMPTY_LOADED_SKILLS;
+  const activeLoadedSkills = loadedSkillsInfo.skills;
+  const activeLoadedSkillsBytes = loadedSkillsInfo.bytes;
+  const councilVerdict = verdictsByConv[activeConvId] ?? null;
+  const effectiveCouncilMode = councilMode || Boolean(councilModeByConv[activeConvId]);
+  const failedTerminalOutput = failedTermByConv[activeConvId] ?? null;
+  const activeRunStatus = runStatusByConv[activeConvId] ?? { state: 'idle' as const, text: '' };
+  const runStatusState = activeRunStatus.state;
+  const runStatusText = activeRunStatus.text;
+  const visualizerStatusState: 'idle' | 'running' | 'waiting' | 'error' =
+    runStatusState === 'waiting_handover' || runStatusState === 'waiting_choice'
+      ? 'waiting'
+      : runStatusState === 'queued'
+        ? 'running'
+        : runStatusState;
+  const showBrowserDock = browserDockOpen || browserMode || Boolean(pendingHandover);
+  const mergedFilmstripCount = useMemo(
+    () => mergeFilmstripFrames(filmstripFrames, runEvents).length,
+    [filmstripFrames, runEvents],
+  );
+
+  const setMessagesForConv = (
+    convId: string,
+    updater: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[]),
+  ) => {
+    setMessagesByConv((prev) => {
+      const cur = prev[convId] ?? [];
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      const out = { ...prev, [convId]: next };
+      messagesByConvRef.current = out;
+      return out;
+    });
+  };
+  const setMessages = (updater: ChatMessage[] | ((prev: ChatMessage[]) => ChatMessage[])) => {
+    setMessagesForConv(activeConvIdRef.current, updater);
+  };
+
+  const setActiveRunIdForConv = (convId: string, runId: string | null) => {
+    setActiveRunIdByConv((prev) => {
+      const out = { ...prev, [convId]: runId };
+      activeRunIdByConvRef.current = out;
+      return out;
+    });
+    if (convId === activeConvIdRef.current) {
+      activeRunIdRef.current = runId;
+    }
+  };
+  const setLastRunIdForConv = (convId: string, runId: string | null) => {
+    setLastRunIdByConv((prev) => ({ ...prev, [convId]: runId }));
+  };
+  const setLastEditRunIdForConv = (convId: string, runId: string | null) => {
+    setLastEditRunIdByConv((prev) => ({ ...prev, [convId]: runId }));
+  };
+  const setRunStatusForConv = (
+    convId: string,
+    updater: ConvRunStatusEntry | ((prev: ConvRunStatusEntry) => ConvRunStatusEntry),
+  ) => {
+    setRunStatusByConv((prev) => {
+      const cur = prev[convId] ?? { state: 'idle' as const, text: '' };
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [convId]: next };
+    });
+  };
+  const setRunStatusText = (text: string) => {
+    setRunStatusForConv(activeConvIdRef.current, (cur) => ({ ...cur, text }));
+  };
+  const setRunStatusState = (state: ConvRunStatusState) => {
+    setRunStatusForConv(activeConvIdRef.current, (cur) => ({ ...cur, state }));
+  };
+  const setEventsForConv = (
+    convId: string,
+    updater: RunEvent[] | ((prev: RunEvent[]) => RunEvent[]),
+  ) => {
+    setEventsByConv((prev) => {
+      const cur = prev[convId] ?? [];
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [convId]: next };
+    });
+  };
+  const setPlansForConv = (
+    convId: string,
+    updater: PlanStepItem[] | ((prev: PlanStepItem[]) => PlanStepItem[]),
+  ) => {
+    setPlansByConv((prev) => {
+      const cur = prev[convId] ?? [];
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [convId]: next };
+    });
+  };
+  const setSubagentsForConv = (
+    convId: string,
+    updater: SubagentLaneItem[] | ((prev: SubagentLaneItem[]) => SubagentLaneItem[]),
+  ) => {
+    setSubagentsByConv((prev) => {
+      const cur = prev[convId] ?? [];
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [convId]: next };
+    });
+  };
+  const setChangedFilesForConv = (
+    convId: string,
+    updater:
+      | Record<string, ChangedFileEntry>
+      | ((prev: Record<string, ChangedFileEntry>) => Record<string, ChangedFileEntry>),
+  ) => {
+    setChangedFilesByConv((prev) => {
+      const cur = prev[convId] ?? {};
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      const out = { ...prev, [convId]: next };
+      changedFilesByConvRef.current = out;
+      return out;
+    });
+  };
+  const setPendingApprovalForConv = (convId: string, val: ApprovalRequestPayload | null) => {
+    setPendingApprovalByConv((prev) => {
+      const out = { ...prev, [convId]: val };
+      pendingApprovalByConvRef.current = out;
+      return out;
+    });
+  };
+  const setPendingHandoverForConv = (convId: string, val: PendingBrowserHandover | null) => {
+    setPendingHandoverByConv((prev) => {
+      const out = { ...prev, [convId]: val };
+      pendingHandoverByConvRef.current = out;
+      return out;
+    });
+  };
+  const setPendingChoiceForConv = (convId: string, val: UserChoiceRequestPayload | null) => {
+    pendingChoiceByConvRef.current = { ...pendingChoiceByConvRef.current, [convId]: val };
+    setPendingChoiceByConv((prev) => {
+      const out = { ...prev, [convId]: val };
+      pendingChoiceByConvRef.current = out;
+      return out;
+    });
+  };
+  const setQueuedRunsForConv = (
+    convId: string,
+    updater: QueuedRunInfo[] | ((prev: QueuedRunInfo[]) => QueuedRunInfo[]),
+  ) => {
+    setQueuedRunsByConv((prev) => {
+      const cur = prev[convId] ?? [];
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      const out = { ...prev, [convId]: next };
+      queuedRunsByConvRef.current = out;
+      return out;
+    });
+  };
+  const setFilmstripForConv = (
+    convId: string,
+    updater: ActionFrameItem[] | ((prev: ActionFrameItem[]) => ActionFrameItem[]),
+  ) => {
+    setFilmstripByConv((prev) => {
+      const cur = prev[convId] ?? [];
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [convId]: next };
+    });
+  };
+  const setLoadedSkillsForConv = (
+    convId: string,
+    updater:
+      | { skills: string[]; bytes: number }
+      | ((prev: { skills: string[]; bytes: number }) => { skills: string[]; bytes: number }),
+  ) => {
+    setLoadedSkillsByConv((prev) => {
+      const cur = prev[convId] ?? EMPTY_LOADED_SKILLS;
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [convId]: next };
+    });
+  };
+  const setVerdictsForConv = (convId: string, val: string | null) => {
+    setVerdictsByConv((prev) => ({ ...prev, [convId]: val }));
+  };
+  const setCouncilModeForConv = (convId: string, val: boolean) => {
+    setCouncilModeByConv((prev) => ({ ...prev, [convId]: val }));
+  };
+  const setFailedTermForConv = (
+    convId: string,
+    val: { exitCode: number; command: string; output: string } | null,
+  ) => {
+    setFailedTermByConv((prev) => ({ ...prev, [convId]: val }));
+  };
+  const closeStreamForConv = (convId: string) => {
+    const fn = sseUnsubsByConvRef.current.get(convId);
+    if (fn) {
+      fn();
+      sseUnsubsByConvRef.current.delete(convId);
+    }
+    sseRunIdByConvRef.current.delete(convId);
+  };
+
+  useEffect(() => {
+    activeConvIdRef.current = activeConvId;
+    activeRunIdRef.current = activeRunIdByConvRef.current[activeConvId] ?? null;
+  }, [activeConvId]);
+
+  useEffect(() => {
+    activeRunIdRef.current = activeRunId;
+  }, [activeRunId]);
+
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  useEffect(() => {
+    if (browserMode) {
+      setBrowserDockOpen(true);
+    }
+  }, [browserMode]);
+
+  const attachments = useMemo(
+    () => attachmentsByConv[activeConvId] ?? EMPTY_ATTACHMENTS,
+    [attachmentsByConv, activeConvId],
+  );
+  const setCurrentAttachments = (
+    updater: DraftAttachment[] | ((prev: DraftAttachment[]) => DraftAttachment[]),
+    convIdOverride?: string,
+  ) => {
+    const targetId = convIdOverride || activeConvIdRef.current;
+    setAttachmentsByConv((prev) => {
+      const current = prev[targetId] ?? [];
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      return { ...prev, [targetId]: next };
+    });
+  };
+
+  const currentDraft = draftByConv[activeConvId] ?? '';
+  const setCurrentDraft = (val: string) => {
+    const cid = activeConvIdRef.current;
+    setDraftByConv((prev) => ({ ...prev, [cid]: val }));
+  };
+
+  const refreshConversations = async (apiClient = clientRef.current) => {
+    if (!apiClient) return;
+    try {
+      const convRes = await apiClient.listConversations();
+      const serverList = Array.isArray(convRes.conversations) ? convRes.conversations : [];
+      const serverIds = new Set(serverList.map((c: any) => c.id));
+      const extras: any[] = [];
+      unpersistedConvsRef.current.forEach((optConv, cid) => {
+        if (!serverIds.has(cid)) {
+          extras.push(optConv);
+        } else {
+          unpersistedConvsRef.current.delete(cid);
+        }
+      });
+      setConversations([...extras, ...serverList]);
+    } catch {}
+  };
+
+  const refreshCloudAccount = async (apiClient = clientRef.current) => {
+    if (!apiClient) return;
+    const [accRes, authRes] = await Promise.allSettled([
+      apiClient.getCloudAccount(),
+      apiClient.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status'),
+    ]);
+    if (accRes.status === 'fulfilled' && accRes.value) {
+      setCloudAccount(accRes.value);
+    }
+    if (authRes.status === 'fulfilled' && authRes.value?.auth) {
+      setGoogleAuthStatus(authRes.value.auth);
+    }
+  };
+
+  const refreshWorkspaceTree = async (apiClient: RuntimeApiClient, wsRoot: string) => {
+    try {
+      const r = await apiClient.req<{ tree: FolderTreeNode }>('/api/workspaces/tree', {
+        method: 'POST',
+        body: JSON.stringify({ workspace_root: wsRoot, max_depth: 5 }),
+      });
+      setWorkspaceTree(r.tree);
+    } catch {}
+  };
+
+  const refreshWorktrees = async (apiClient = clientRef.current, wsRoot = workspaceRootRef.current) => {
+    if (!apiClient || !wsRoot || !wsRoot.trim()) {
+      setWorktrees([]);
+      return;
+    }
+    try {
+      const res = await apiClient.listWorktrees(wsRoot);
+      setWorktrees(Array.isArray(res?.worktrees) ? res.worktrees : []);
+    } catch {
+      // Optional runtime route
+    }
+  };
+
+  const refreshExternalEdits = async (apiClient = clientRef.current, wsRoot = workspaceRootRef.current) => {
+    if (!apiClient || !wsRoot || !wsRoot.trim()) {
+      setExternalEdits([]);
+      return;
+    }
+    try {
+      const res = await apiClient.getExternalEdits(wsRoot);
+      const list = Array.isArray(res?.external_edits)
+        ? res.external_edits
+        : Array.isArray(res?.edits)
+          ? res.edits
+          : [];
+      setExternalEdits(list);
+    } catch {
+      // Optional runtime route
+    }
+  };
+
+  const runUpdateCheck = async (apiClient = clientRef.current) => {
+    if (!apiClient) return;
+    setCheckingUpdates(true);
+    try {
+      const info = await checkForUpdateUnified(apiClient);
+      setUpdateInfo(info);
+      if (info.has_update) {
+        setUpdateBannerDismissed(false);
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo?.has_update) return;
+    setInstallingUpdate(true);
+    try {
+      if (updateInfo.tauri_update) {
+        if (updateInfo.tauri_update.download && updateInfo.tauri_update.install) {
+          await updateInfo.tauri_update.download();
+          await prepareSidecarForRestartOrUpdate();
+          await updateInfo.tauri_update.install();
+        } else {
+          await prepareSidecarForRestartOrUpdate();
+          await updateInfo.tauri_update.downloadAndInstall();
+        }
+        await relaunchAfterUpdate();
+        return;
+      }
+      const targetUrl = updateInfo.download_url || updateInfo.release_url;
+      if (targetUrl) {
+        await openExternalUrl(targetUrl);
+        setRunStatusText(`Opened update download: v${updateInfo.latest_version}`);
+      } else {
+        await relaunchAfterUpdate();
+      }
+    } catch (err: any) {
+      setRunStatusState('error');
+      setRunStatusText(`Update error: ${err?.message || 'Failed to apply update'}`);
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
+  const bootStudio = async () => {
+    const conn = await detectRuntimeConnection();
+    for (let i = 0; i < 30; i++) {
+      try {
+        const h = await fetch(`${conn.baseUrl}/healthz`);
+        if (h.ok) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    const api = new RuntimeApiClient(conn);
+    clientRef.current = api;
+    setClient(api);
+    await loadInitialData(api);
+  };
+
+  const loadInitialData = async (api: RuntimeApiClient, syncActiveBotEffort = false) => {
+    const [provRes, modRes, botRes, convRes, setRes, authRes, wsRes, compRes, skRes, cloudRes] = await Promise.all([
+      api.req<{ providers: ProviderConfig[] }>('/api/providers'),
+      api.req<{ models: ModelMetadata[] }>('/api/models'),
+      api.req<{ bots: BotProfile[] }>('/api/bots'),
+      api.req<{ conversations: any[] }>('/api/conversations'),
+      api.req<{ settings: Record<string, { value: string }> }>('/api/settings?scope=global'),
+      api.req<{ auth: GoogleAuthStatus }>('/api/auth/google/status').catch(() => ({ auth: null })),
+      api.req<{ workspaces: { id?: string; name?: string; root_path: string }[] }>('/api/workspaces').catch(() => ({ workspaces: [] })),
+      api.getComputerState().catch(() => ({ state: null })),
+      api.req<{ skills: any[] }>('/api/skills').catch(() => ({ skills: [] })),
+      api.getCloudAccount().catch(() => null),
+    ]);
+
+    setProviders(provRes.providers);
+    setModels(modRes.models);
+    setBots(botRes.bots);
+    if (syncActiveBotEffort || !localStorage.getItem('gemini_bots_reasoning_effort')) {
+      const curBot = botRes.bots.find((b) => b.id === selectedBotId);
+      if (curBot?.reasoning_effort) {
+        handleChangeReasoningEffort(curBot.reasoning_effort as ReasoningEffort);
+      }
+    }
+    setConversations(convRes.conversations);
+    setRecentWorkspaces(wsRes.workspaces || []);
+    setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
+    if (cloudRes) {
+      setCloudAccount(cloudRes);
+    }
+    if (compRes?.state) {
+      setBotComputerState(compRes.state);
+    }
+    void runUpdateCheck(api);
+    if (authRes?.auth) {
+      setGoogleAuthStatus(authRes.auth);
+      setSidebarAvatarFailed(false);
+    }
+
+    const parsedAvatars: Record<string, BotAvatarConfig> = {};
+    const parsedModelPrefs: Record<string, ModelPreference> = {};
+    for (const [k, entry] of Object.entries(setRes.settings || {})) {
+      if (k.startsWith('bot_avatar:') && entry?.value) {
+        try {
+          const raw = JSON.parse(entry.value);
+          parsedAvatars[k.slice('bot_avatar:'.length)] = {
+            shape: raw.shape,
+            finish: normalizeBotFinish(raw.finish),
+          };
+        } catch {}
+      } else if (k.startsWith('model_prefs:') && entry?.value) {
+        try {
+          parsedModelPrefs[k.slice('model_prefs:'.length)] = JSON.parse(entry.value);
+        } catch {}
+      }
+    }
+    setAvatarMap(parsedAvatars);
+    setModelPrefs(parsedModelPrefs);
+
+    const gSys = setRes.settings?.system_prompt?.value || '';
+    const fm = (setRes.settings?.font_mode?.value as 'sans' | 'serif' | 'mono') || 'sans';
+    const fs = setRes.settings?.font_size?.value || '14px';
+    const rm = setRes.settings?.reduced_motion?.value === 'true';
+    const vm = setRes.settings?.voice_model?.value || 'heygen/heygen-voice-1-turbo';
+    const vn = setRes.settings?.voice_name?.value || 'nadine';
+    setGlobalSystemPrompt(gSys);
+    setFontMode(fm);
+    setFontSize(fs);
+    setReducedMotion(rm);
+    setVoiceModel(vm);
+    setVoiceName(vn);
+    voiceModelRef.current = vm;
+    voiceNameRef.current = vn;
+
+    const currentStillExists = modRes.models.some(
+      (m) => m.provider_id === selectedProviderId && m.id === selectedModelId,
+    );
+    if (!currentStillExists) {
+      const studioDefault =
+        modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-ultra') ||
+        modRes.models.find((m) => m.provider_id === 'gemini_studio') ||
+        modRes.models[0];
+      if (studioDefault) {
+        setSelectedProviderId(studioDefault.provider_id);
+        setSelectedModelId(studioDefault.id);
+      }
+    }
+    if (modRes.models.length > 0) {
+      const pickPair = () => {
+        const customOrKeyed = new Set(
+          (provRes.providers || [])
+            .filter((p) => (p.has_key || p.is_custom) && p.id !== 'gemini_studio')
+            .map((p) => p.id),
+        );
+        const keyedModels = modRes.models.filter((m) => customOrKeyed.has(m.provider_id));
+        const readyProviders = new Set(
+          (provRes.providers || [])
+            .filter((p) => p.has_key || String(p.status || '').toLowerCase() === 'ready')
+            .map((p) => p.id),
+        );
+        const readyModels = modRes.models.filter((m) => readyProviders.has(m.provider_id));
+        const pool =
+          keyedModels.length > 0
+            ? keyedModels
+            : readyModels.length > 0
+              ? readyModels
+              : modRes.models;
+        const fastMock = pool.find((m) => m.id === 'mock-fast');
+        const thoroughMock = pool.find((m) => m.id === 'mock-thorough');
+        const mA =
+          fastMock ||
+          pool.find((m) => m.provider_id === selectedProviderId && m.id === selectedModelId) ||
+          pool[0];
+        const mB =
+          (thoroughMock && thoroughMock.id !== mA.id ? thoroughMock : undefined) ||
+          pool.find((m) => m.id !== mA.id || m.provider_id !== mA.provider_id) ||
+          modRes.models.find((m) => m.id !== mA.id || m.provider_id !== mA.provider_id) ||
+          mA;
+        setCompareCandidateA({
+          provider_id: mA.provider_id,
+          model_id: mA.id,
+          reasoning_effort: 'low',
+        });
+        setCompareCandidateB({
+          provider_id: mB.provider_id,
+          model_id: mB.id,
+          reasoning_effort: 'high',
+        });
+      };
+      pickPair();
+    }
+
+    const isGoogleSignedIn = Boolean(authRes?.auth?.signed_in);
+    const hasReadyProvider = (provRes?.providers || []).some((p) => p.has_key);
+    if (!isGoogleSignedIn && !hasReadyProvider && !localStorage.getItem('gemini_bots_onboarding_dismissed')) {
+      setShowOnboarding(true);
+    }
+  };
+
+  useEffect(() => {
+    setSidebarAvatarFailed(false);
+  }, [googleAuthStatus?.user?.picture]);
+
+  useEffect(() => {
+    if (!client) return;
+    if (view === 'chat') {
+      const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
+      client
+        .req<{ skills: any[] }>(`/api/skills${q}`)
+        .then((skRes) => {
+          setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
+        })
+        .catch(() => {});
+    } else if (view === 'settings') {
+      void refreshCloudAccount(client);
+    }
+  }, [client, view, workspaceRoot]);
+
+  // F17 Worktrees & F21 External Edit Watcher polling
+  useEffect(() => {
+    if (!client || !workspaceRoot || !workspaceRoot.trim()) {
+      setWorktrees([]);
+      setExternalEdits([]);
+      return;
+    }
+    void refreshWorktrees(client, workspaceRoot);
+    void refreshExternalEdits(client, workspaceRoot);
+    const timer = window.setInterval(() => {
+      void refreshExternalEdits(client, workspaceRoot);
+    }, 2500);
+    const onFocus = () => {
+      void refreshExternalEdits(client, workspaceRoot);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [client, workspaceRoot, activeConvId]);
+
+  useEffect(() => {
+    if (!showModelPopover) return;
+    const onDown = (e: MouseEvent) => {
+      if (modelPopoverRef.current && !modelPopoverRef.current.contains(e.target as Node)) {
+        setShowModelPopover(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowModelPopover(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [showModelPopover]);
+
+  useEffect(() => {
+    if (!windowSnapOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (windowSnapRef.current && !windowSnapRef.current.contains(e.target as Node)) {
+        setWindowSnapOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [windowSnapOpen]);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            setCommandPaletteQuery('');
+            setCommandPaletteIdx(0);
+          }
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
+
+  useEffect(() => {
+    if (commandPaletteOpen) {
+      window.setTimeout(() => commandPaletteInputRef.current?.focus(), 20);
+    }
+  }, [commandPaletteOpen]);
+
+  const hasAnyActiveRun = useMemo(
+    () => Boolean(activeRunId) || Object.values(activeRunIdByConv).some(Boolean),
+    [activeRunId, activeRunIdByConv],
+  );
+
+  useEffect(() => {
+    if (!client || (!botComputerState?.active && !hasAnyActiveRun)) return;
+    let cancelled = false;
+    const pollFast = async () => {
+      try {
+        const res = await client.getComputerOverlayState();
+        if (cancelled || !res?.state) return;
+        setBotComputerState((prev) =>
+          prev
+            ? { ...prev, ...res.state }
+            : (res.state as BotComputerState),
+        );
+      } catch {
+        try {
+          const full = await client.getComputerState();
+          if (!cancelled && full?.state) setBotComputerState(full.state);
+        } catch {}
+      }
+    };
+    const fastMs = botComputerState?.active ? 90 : 500;
+    const fastTimer = window.setInterval(() => {
+      void pollFast();
+    }, fastMs);
+    const fullTimer = window.setInterval(() => {
+      client
+        .getComputerState()
+        .then((r) => {
+          if (!cancelled && r?.state) setBotComputerState(r.state);
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(fastTimer);
+      window.clearInterval(fullTimer);
+    };
+  }, [client, botComputerState?.active, hasAnyActiveRun]);
+
+  useEffect(() => {
+    if (!client) return;
+    const timer = window.setInterval(async () => {
+      const tracked = Array.from(backgroundRunsRef.current.entries());
+      if (tracked.length === 0) return;
+      for (const [convId, entry] of tracked) {
+        if (activeConvIdRef.current === convId) {
+          backgroundRunsRef.current.delete(convId);
+          continue;
+        }
+        try {
+          const snap = await client.getRun(entry.runId);
+          const runObj = snap?.run || snap;
+          const st = String(runObj?.status || '').toLowerCase();
+          if (!st) continue;
+          if (st === 'waiting_handover') {
+            if (entry.status !== 'waiting_handover') {
+              backgroundRunsRef.current.set(convId, { ...entry, status: 'waiting_handover' });
+              setConvBadgeMap((prev) => ({ ...prev, [convId]: 'waiting_handover' }));
+              setRunStatusForConv(convId, (cur) => ({
+                state: 'waiting_handover',
+                text: cur.text || 'Waiting for browser handover (login / CAPTCHA)',
+              }));
+              setBgNotifications((prev) => [
+                ...prev.filter((n) => n.convId !== convId),
+                {
+                  convId,
+                  title: entry.title,
+                  status: 'waiting_handover',
+                  preview: 'Browser handover required (login / CAPTCHA / 2FA)',
+                },
+              ]);
+            }
+          } else if (st === 'waiting_choice') {
+            const snapChoice =
+              (snap as any)?.pending_choice || (runObj as any)?.pending_choice || null;
+            if (
+              snapChoice &&
+              pendingChoiceByConvRef.current[convId]?.choice_id !== snapChoice.choice_id
+            ) {
+              setPendingChoiceForConv(convId, snapChoice);
+            }
+            if (entry.status !== 'waiting_choice') {
+              backgroundRunsRef.current.set(convId, { ...entry, status: 'waiting_choice' });
+              setConvBadgeMap((prev) => ({ ...prev, [convId]: 'waiting_choice' }));
+              setRunStatusForConv(convId, (cur) => ({
+                state: 'waiting_choice',
+                text: cur.text || 'Waiting for your choice',
+              }));
+              setBgNotifications((prev) => [
+                ...prev.filter((n) => n.convId !== convId),
+                {
+                  convId,
+                  title: entry.title,
+                  status: 'waiting_choice',
+                  preview: 'Bot is waiting for your selection',
+                },
+              ]);
+            }
+          } else if (st === 'waiting_approval' || st === 'waiting') {
+            if (entry.status !== 'waiting_approval') {
+              backgroundRunsRef.current.set(convId, { ...entry, status: 'waiting_approval' });
+              setConvBadgeMap((prev) => ({ ...prev, [convId]: 'waiting_approval' }));
+              setBgNotifications((prev) => [
+                ...prev.filter((n) => n.convId !== convId),
+                {
+                  convId,
+                  title: entry.title,
+                  status: 'waiting_approval',
+                  preview: 'Action waiting for your approval',
+                },
+              ]);
+            }
+          } else if (st === 'queued') {
+            if (entry.status !== 'queued') {
+              backgroundRunsRef.current.set(convId, { ...entry, status: 'queued' });
+              setConvBadgeMap((prev) => ({ ...prev, [convId]: 'queued' }));
+            }
+          } else if (st === 'completed' || st === 'failed' || st === 'canceled') {
+            // Check if a queued run took over before declaring the conversation idle
+            const qRes = await client.getRunQueue(convId).catch(() => ({ queue: [] }));
+            const nextQueue = Array.isArray(qRes.queue) ? qRes.queue : [];
+            setQueuedRunsForConv(convId, nextQueue);
+            const attachedRunId = sseRunIdByConvRef.current.get(convId);
+            if (!attachedRunId || attachedRunId === entry.runId) {
+              setMessagesForConv(convId, (prev) =>
+                prev.map((m) =>
+                  m.streaming
+                    ? {
+                        ...m,
+                        streaming: false,
+                        content:
+                          m.content ||
+                          (st === 'completed' ? String(runObj?.partial_response || '') : m.content),
+                      }
+                    : m,
+                ),
+              );
+              const previewMsg =
+                st === 'completed'
+                  ? String(runObj?.partial_response || '').slice(0, 120) || 'Background task completed'
+                  : st === 'failed'
+                    ? String(runObj?.error_message || 'Background task failed')
+                    : 'Task stopped';
+              handleTerminalRunOutcome(
+                client,
+                entry.runId,
+                convId,
+                st,
+                runObj?.workspace_root || workspaceRootRef.current || null,
+                previewMsg,
+              );
+            } else {
+              backgroundRunsRef.current.delete(convId);
+            }
+          }
+        } catch {
+          // Run may not exist on mocked tests or network hiccup
+        }
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [client]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', 'dark');
+    bootStudio().catch((e) => setRunStatusText(`Runtime connection error: ${e.message}`));
+    getPetWindowVisible().then(setPetVisible).catch(() => {});
+    let unlistenPet: (() => void) | null = null;
+    if (isTauriEnvironment()) {
+      import('@tauri-apps/api/event')
+        .then(({ listen }) =>
+          listen<string | { conversation_id?: string | null } | null>('pet-open-conversation', async (ev) => {
+            setView('chat');
+            const raw = ev.payload;
+            const convId = typeof raw === 'string' ? raw : raw?.conversation_id ?? null;
+            if (!convId) return;
+            let targetConv = conversationsRef.current.find((c) => c.id === convId);
+            const api = clientRef.current;
+            if (!targetConv && api) {
+              try {
+                const convRes = await api.listConversations();
+                const list = Array.isArray(convRes.conversations) ? convRes.conversations : [];
+                targetConv = list.find((c: any) => c.id === convId);
+              } catch {}
+            }
+            await selectConversationRef.current(targetConv || { id: convId });
+          })
+        )
+        .then((fn) => {
+          unlistenPet = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      sseUnsubsByConvRef.current.forEach((fn) => fn());
+      sseUnsubsByConvRef.current.clear();
+      sseRunIdByConvRef.current.clear();
+      unlistenPet?.();
+      stopActiveAudio();
+      if (activeCaptureRef.current) {
+        void activeCaptureRef.current.stop().catch(() => {});
+        activeCaptureRef.current = null;
+      }
+      if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', 'dark');
+    document.documentElement.setAttribute('data-font', fontMode);
+    document.documentElement.setAttribute('data-reduced-motion', String(reducedMotion));
+    document.documentElement.style.setProperty('--prose-size', fontSize);
+  }, [fontMode, fontSize, reducedMotion]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
+  }, [messages, runEvents, pendingApproval, reducedMotion]);
+
+  const activeModelMeta = useMemo(
+    () => models.find((m) => m.id === selectedModelId && m.provider_id === selectedProviderId) || null,
+    [models, selectedModelId, selectedProviderId],
+  );
+
+  const gemini4Models = useMemo(
+    () => models.filter((m) => m.provider_id === 'gemini_studio'),
+    [models],
+  );
+  const readyExternalModels = useMemo(() => {
+    const readyPids = new Set(
+      providers.filter((p) => p.id !== 'gemini_studio' && (p.has_key || !p.requires_key)).map((p) => p.id),
+    );
+    return models.filter((m) => m.provider_id !== 'gemini_studio' && readyPids.has(m.provider_id)).slice(0, 24);
+  }, [models, providers]);
+
+  const activeBot = useMemo(
+    () => bots.find((b) => b.id === selectedBotId) || bots[0] || null,
+    [bots, selectedBotId],
+  );
+
+  const activeBotAvatar = useMemo(
+    () =>
+      activeBot
+        ? avatarMap[activeBot.id] || getDefaultAvatarForBot(activeBot.id, activeBot.role)
+        : getDefaultAvatarForBot('bot_koordinator', 'coordinator'),
+    [activeBot, avatarMap],
+  );
+
+  const activeBotMood: BotMood = useMemo(() => {
+    if (runStatusState === 'error') return 'error';
+    if (pendingApproval || pendingHandover || pendingChoice) return 'waiting';
+    if (activeRunId) {
+      const last = runEvents[runEvents.length - 1];
+      if (last && (last.kind === 'tool_started' || last.kind === 'subagent_started' || last.kind === 'vision_analyzing')) {
+        return 'working';
+      }
+      return 'thinking';
+    }
+    if (justFinishedHappy) return 'happy';
+    if (currentDraft.trim().length > 0) return 'listening';
+    return 'idle';
+  }, [runStatusState, pendingApproval, pendingHandover, pendingChoice, activeRunId, runEvents, justFinishedHappy, currentDraft]);
+
+  useEffect(() => {
+    if (!client || !workspaceRoot) {
+      setWorkspaceRulesText('');
+      setWorkspaceRulesLoaded(false);
+      setWorkspacePrompts([]);
+      return;
+    }
+    let cancelled = false;
+    setWorkspaceRulesLoaded(false);
+    client
+      .getWorkspaceRules(workspaceRoot)
+      .then((res) => {
+        if (!cancelled) {
+          setWorkspaceRulesText(res?.exists ? String(res.content || '') : '');
+          setWorkspaceRulesLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorkspaceRulesText('');
+          setWorkspaceRulesLoaded(false);
+        }
+      });
+    client
+      .getWorkspacePrompts(workspaceRoot)
+      .then((res) => {
+        if (!cancelled) {
+          setWorkspacePrompts(Array.isArray(res?.prompts) ? res.prompts : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorkspacePrompts([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, workspaceRoot, rulesRefreshNonce, codeRefreshNonce]);
+
+  useEffect(() => {
+    if (!client) return;
+    const convText = messages.map((m) => m.content).join('\n');
+    const attText = attachments
+      .map((a) => (a.kind === 'image' ? `[Image: ${a.name}]` : a.content.slice(0, 6000)))
+      .join('\n');
+    const skillsPlaceholderLen = Math.max(
+      activeLoadedSkillsBytes,
+      activeLoadedSkills.length * 160,
+    );
+    client
+      .req<{ breakdown: ContextBreakdown }>('/api/context/breakdown', {
+        method: 'POST',
+        body: JSON.stringify({
+          model_id: selectedModelId,
+          context_limit: activeModelMeta?.context_length ?? 1048576,
+          reserved_output_tokens: 8000,
+          system_prompt: `${globalSystemPrompt}\n${workspaceSystemPrompt}`,
+          workspace_root: workspaceRoot || undefined,
+          rules_text: workspaceRulesLoaded ? workspaceRulesText : undefined,
+          conversation_text: convText,
+          skill_metadata_text: 'x'.repeat(skillsPlaceholderLen),
+          tool_schemas_text: '20 agent tools',
+          attachments_text: attText,
+          tool_results_text: '',
+        }),
+      })
+      .then((r) => setContextBreakdown(r.breakdown))
+      .catch(() => {});
+  }, [client, messages, attachments, selectedModelId, activeModelMeta, globalSystemPrompt, workspaceSystemPrompt, workspaceRoot, workspaceRulesText, workspaceRulesLoaded, activeLoadedSkills, activeLoadedSkillsBytes]);
+
+  const syncConvMeta = async (
+    api: RuntimeApiClient,
+    convId: string,
+    patch: { workspace_root?: string | null; provider_id?: string; model_id?: string; bot_id?: string },
+  ) => {
+    await api
+      .req(`/api/conversations/${convId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      })
+      .catch(() => {});
+    setConversations((prev) =>
+      prev.map((c) => (c.id === convId ? { ...c, ...patch } : c)),
+    );
+  };
+
+  const handleAvatarChange = async (botId: string, next: BotAvatarConfig) => {
+    setAvatarMap((prev) => ({ ...prev, [botId]: next }));
+    if (!client) return;
+    await client.req('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        scope: 'global',
+        key: `bot_avatar:${botId}`,
+        value: JSON.stringify(next),
+      }),
+    });
+  };
+
+  const handleSaveModelPref = async (modelId: string, pref: ModelPreference) => {
+    setModelPrefs((prev) => ({ ...prev, [modelId]: pref }));
+    if (modelId === selectedModelId && pref.reasoning_effort) {
+      setReasoningEffort(pref.reasoning_effort);
+      localStorage.setItem('gemini_bots_reasoning_effort', pref.reasoning_effort);
+    }
+    if (!client) return;
+    await client.req('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        scope: 'global',
+        key: `model_prefs:${modelId}`,
+        value: JSON.stringify(pref),
+      }),
+    });
+  };
+
+  const applyWorkspacePath = async (chosenPath: string) => {
+    if (!client) return;
+    const res = await client.req<{ root_path: string; name: string }>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify({ root_path: chosenPath }),
+    });
+    setWorkspaceRoot(res.root_path);
+    setRecentWorkspaces((prev) => [
+      { name: res.name, root_path: res.root_path },
+      ...prev.filter((w) => w.root_path !== res.root_path),
+    ]);
+    const [wsSet] = await Promise.all([
+      client.req<{ settings: Record<string, { value: string }> }>(
+        `/api/settings?scope=${encodeURIComponent(`workspace:${res.root_path}`)}`,
+      ),
+      refreshWorkspaceTree(client, res.root_path),
+      syncConvMeta(client, activeConvId, { workspace_root: res.root_path }),
+    ]);
+    setWorkspaceSystemPrompt(wsSet.settings?.system_prompt?.value || '');
+    setCodePanelOpen(true);
+    setView('chat');
+  };
+
+  const handlePickWorkspace = () => {
+    if (!client) return;
+    setShowProjectModal(true);
+  };
+
+  const processAttachedFiles = (files: FileList | File[]) => {
+    const targetConvId = activeConvIdRef.current;
+    const wsSnapshot = workspaceRoot;
+    Array.from(files).forEach((f) => {
+      const isImage =
+        f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name);
+      if (!isImage && isOfficeOrArchiveFile(f)) {
+        void (async () => {
+          const api = clientRef.current;
+          if (!api) {
+            setCurrentAttachments(
+              (prev) => [
+                ...prev,
+                {
+                  name: f.name || 'document',
+                  size: f.size,
+                  kind: 'file',
+                  mime_type: f.type || 'application/octet-stream',
+                  content: `[Document "${f.name}" (${f.size} bytes) waiting for runtime connection]`,
+                },
+              ],
+              targetConvId,
+            );
+            return;
+          }
+          try {
+            const res = await api.extractDocumentFile(f, {
+              workspace_root: wsSnapshot || undefined,
+            });
+            const doc = res?.document;
+            const headerParts = [
+              `[Extracted ${String(doc?.format || 'document').toUpperCase()}: ${doc?.filename || f.name} (${doc?.size_bytes ?? f.size} bytes)]`,
+            ];
+            if (doc?.sheets?.length) {
+              headerParts.push(
+                `Sheets: ${doc.sheets.map((s) => `${s.name} (${s.row_count} rows)`).join(', ')}`,
+              );
+            }
+            if (doc?.pages?.length) {
+              headerParts.push(`Pages: ${doc.pages.length}`);
+            }
+            if (doc?.entries?.length) {
+              headerParts.push(`Archive entries: ${doc.entries.length}`);
+            }
+            const formatted = `${headerParts.join(' | ')}\n\n${doc?.text || ''}`.trim();
+            setCurrentAttachments(
+              (prev) => [
+                ...prev,
+                {
+                  name: doc?.filename || f.name || 'document',
+                  size: doc?.size_bytes ?? f.size,
+                  kind: 'file',
+                  mime_type: f.type || 'text/plain',
+                  content: formatted,
+                },
+              ],
+              targetConvId,
+            );
+          } catch (err: any) {
+            setCurrentAttachments(
+              (prev) => [
+                ...prev,
+                {
+                  name: f.name || 'document',
+                  size: f.size,
+                  kind: 'file',
+                  mime_type: f.type || 'application/octet-stream',
+                  content: `[Binary document "${f.name}" (${f.size} bytes): extraction failed — ${err?.message || 'unsupported or unreadable file'}]`,
+                },
+              ],
+              targetConvId,
+            );
+          }
+        })();
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        setCurrentAttachments(
+          (prev) => [
+            ...prev,
+            {
+              name: f.name || `image-${Date.now()}.png`,
+              size: f.size,
+              kind: isImage ? 'image' : 'file',
+              mime_type: f.type || (isImage ? 'image/png' : 'text/plain'),
+              content: String(reader.result || ''),
+            },
+          ],
+          targetConvId,
+        );
+      };
+      if (isImage) {
+        reader.readAsDataURL(f);
+      } else {
+        reader.readAsText(f);
+      }
+    });
+  };
+
+  const handleAttachFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files) processAttachedFiles(e.target.files);
+    e.target.value = '';
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pastedImages: File[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === 'file' && it.type.startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) pastedImages.push(f);
+      }
+    }
+    if (pastedImages.length > 0) {
+      e.preventDefault();
+      processAttachedFiles(pastedImages);
+    }
+  };
+
+  const handleTerminalRunOutcome = (
+    apiClient: RuntimeApiClient,
+    runId: string,
+    targetConvId: string,
+    statusKind: 'completed' | 'failed' | 'canceled',
+    wsRootSnapshot: string | null,
+    previewText?: string,
+  ) => {
+    backgroundRunsRef.current.delete(targetConvId);
+    setPendingApprovalForConv(targetConvId, null);
+    setPendingHandoverForConv(targetConvId, null);
+    setPendingChoiceForConv(targetConvId, null);
+    setSubagentsForConv(targetConvId, []);
+
+    const queuedList = queuedRunsByConvRef.current[targetConvId] ?? [];
+    if (queuedList.length > 0) {
+      const [nextQueued, ...restQueued] = queuedList;
+      setQueuedRunsForConv(targetConvId, restQueued);
+
+      const qStreamMsgId = `m_stream_${nextQueued.run_id}`;
+      const stashedUserMsg = queuedUserMsgByRunRef.current.get(nextQueued.run_id);
+      queuedUserMsgByRunRef.current.delete(nextQueued.run_id);
+      const qUserMsg: ChatMessage = stashedUserMsg || {
+        id: `u_q_${nextQueued.run_id}`,
+        role: 'user',
+        content: nextQueued.goal || '',
+        attachments: [],
+      };
+
+      setMessagesForConv(targetConvId, (prev) => {
+        const nextList = [...prev];
+        if (!nextList.some((m) => m.id === qUserMsg.id) && (qUserMsg.content || qUserMsg.attachments?.length)) {
+          nextList.push(qUserMsg);
+        }
+        if (!nextList.some((m) => m.id === qStreamMsgId)) {
+          nextList.push({
+            id: qStreamMsgId,
+            role: 'assistant',
+            content: '',
+            reasoning_summary: null,
+            citations: [],
+            worker_reports: [],
+            streaming: true,
+          });
+        }
+        return nextList;
+      });
+
+      setActiveRunIdForConv(targetConvId, nextQueued.run_id);
+      setLastRunIdForConv(targetConvId, nextQueued.run_id);
+      setRunStatusForConv(targetConvId, {
+        state: 'running',
+        text: `Starting queued task: ${(nextQueued.goal || '').slice(0, 60)}`,
+      });
+      if (activeConvIdRef.current !== targetConvId) {
+        const convTitle =
+          conversationsRef.current.find((c) => c.id === targetConvId)?.title || 'Chat';
+        backgroundRunsRef.current.set(targetConvId, {
+          runId: nextQueued.run_id,
+          convId: targetConvId,
+          title: convTitle,
+          status: 'running',
+        });
+        setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'running' }));
+      }
+      attachRunStream(
+        apiClient,
+        nextQueued.run_id,
+        targetConvId,
+        qStreamMsgId,
+        0,
+        wsRootSnapshot,
+        0,
+      );
+      void refreshConversations(apiClient);
+      return;
+    }
+
+    closeStreamForConv(targetConvId);
+    setActiveRunIdForConv(targetConvId, null);
+    setRunStatusForConv(targetConvId, {
+      state: statusKind === 'failed' ? 'error' : 'idle',
+      text:
+        statusKind === 'completed'
+          ? 'Task completed'
+          : statusKind === 'failed'
+            ? previewText || 'Task failed'
+            : 'Task stopped',
+    });
+
+    // Guard against races where a queued run landed on the backend right before completion
+    void apiClient
+      .getRunQueue(targetConvId)
+      .then((qRes) => {
+        const serverQueue = Array.isArray(qRes?.queue) ? qRes.queue : [];
+        if (serverQueue.length > 0 && !activeRunIdByConvRef.current[targetConvId]) {
+          setQueuedRunsForConv(targetConvId, serverQueue);
+        }
+      })
+      .catch(() => {});
+
+    const isForeground = activeConvIdRef.current === targetConvId;
+    if (isForeground) {
+      if (statusKind === 'completed') {
+        setJustFinishedHappy(true);
+        if (happyTimerRef.current) window.clearTimeout(happyTimerRef.current);
+        happyTimerRef.current = window.setTimeout(() => setJustFinishedHappy(false), 3200);
+      }
+    } else if (statusKind === 'completed' || statusKind === 'failed') {
+      const convTitle =
+        conversationsRef.current.find((c) => c.id === targetConvId)?.title || 'Background Chat';
+      setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: statusKind }));
+      setBgNotifications((prev) => [
+        ...prev.filter((n) => n.convId !== targetConvId),
+        {
+          convId: targetConvId,
+          title: convTitle,
+          status: statusKind,
+          preview:
+            previewText?.slice(0, 140) ||
+            (statusKind === 'completed' ? 'Background task completed' : 'Background task failed'),
+        },
+      ]);
+      if (typeof document !== 'undefined' && document.hidden && 'Notification' in window) {
+        if (Notification.permission === 'granted') {
+          new Notification('GeForge Agent', {
+            body: `${convTitle}: ${statusKind === 'completed' ? 'Completed' : 'Failed'}`,
+          });
+        }
+      }
+    } else {
+      setConvBadgeMap((prev) => {
+        const copy = { ...prev };
+        delete copy[targetConvId];
+        return copy;
+      });
+    }
+
+    void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+    void refreshConversations(apiClient);
+    void refreshCloudAccount(apiClient);
+    if (wsRootSnapshot) {
+      void refreshWorktrees(apiClient, wsRootSnapshot);
+      void refreshExternalEdits(apiClient, wsRootSnapshot);
+    }
+  };
+
+  const attachRunStream = (
+    apiClient: RuntimeApiClient,
+    runId: string,
+    targetConvId: string,
+    streamMsgId: string,
+    lastSeq = 0,
+    wsRootSnapshot: string | null = workspaceRoot,
+    replayCutoffSeq = 0,
+  ) => {
+    closeStreamForConv(targetConvId);
+    sseRunIdByConvRef.current.set(targetConvId, runId);
+    streamMsgIdByRunRef.current.set(runId, streamMsgId);
+    lastSeqByRunRef.current.set(runId, lastSeq);
+    setLastRunIdForConv(targetConvId, runId);
+
+    const unsub = apiClient.subscribeRunEvents(runId, lastSeq, (ev: RunEvent) => {
+      const evSeq = Number(ev.seq || 0);
+      const prevSeq = lastSeqByRunRef.current.get(runId) ?? 0;
+      if (evSeq > prevSeq) {
+        lastSeqByRunRef.current.set(runId, evSeq);
+      }
+
+      const isForeground = activeConvIdRef.current === targetConvId;
+      const isReplayedText = replayCutoffSeq > 0 && evSeq > 0 && evSeq <= replayCutoffSeq;
+
+      setEventsForConv(targetConvId, (prev) =>
+        prev.some((x) => x.seq === ev.seq && x.run_id === ev.run_id) ? prev : [...prev, ev],
+      );
+
+      if (!['token_delta', 'reasoning_delta', 'action_frame'].includes(ev.kind)) {
+        if (ev.kind === 'subagent_started') {
+          const activeTarget = String(
+            ev.payload?.bot_name || ev.payload?.member || ev.agent_id || 'Bot',
+          ).trim();
+          setRunStatusForConv(targetConvId, (cur) => ({
+            ...cur,
+            text: `Working with @${activeTarget}...`,
+          }));
+        } else {
+          const singleLine = String(ev.summary || '').replace(/\s+/g, ' ').trim();
+          if (singleLine) {
+            setRunStatusForConv(targetConvId, (cur) => ({
+              ...cur,
+              text: singleLine.length > 140 ? `${singleLine.slice(0, 137)}...` : singleLine,
+            }));
+          }
+        }
+      }
+
+      if (ev.kind === 'run_started') {
+        setRunTelemetryByMsgId((prev) => ({
+          ...prev,
+          [streamMsgId]: {
+            ...(prev[streamMsgId] || { steps: [] }),
+            startedAtMs: prev[streamMsgId]?.startedAtMs ?? Date.now(),
+            modelId: (ev.payload?.model_id || ev.payload?.model || selectedModelId) as string,
+            reasoningEffort: (ev.payload?.reasoning_effort || reasoningEffort) as string,
+            adaptiveMode: Boolean(ev.payload?.adaptive_mode || reasoningEffort === 'adaptive'),
+          },
+        }));
+        setRunStatusForConv(targetConvId, (cur) =>
+          cur.state === 'waiting' || cur.state === 'waiting_handover' || cur.state === 'waiting_choice'
+            ? cur
+            : { ...cur, state: 'running' },
+        );
+        if ((queuedRunsByConvRef.current[targetConvId] ?? []).some((q) => q.run_id === runId)) {
+          setQueuedRunsForConv(targetConvId, (prev) => prev.filter((q) => q.run_id !== runId));
+        }
+      } else if (ev.kind === 'external_edit') {
+        if (wsRootSnapshot) {
+          void refreshExternalEdits(apiClient, wsRootSnapshot);
+        } else if (Array.isArray(ev.payload?.external_edits)) {
+          setExternalEdits(ev.payload.external_edits);
+        }
+      } else if (ev.kind === 'token_delta') {
+        if (isReplayedText) return;
+        const delta = String(ev.payload?.delta || '');
+        setMessagesForConv(targetConvId, (prev) =>
+          prev.map((m) => (m.id === streamMsgId ? { ...m, content: m.content + delta, streaming: true } : m)),
+        );
+      } else if (ev.kind === 'reasoning_delta') {
+        if (isReplayedText) return;
+        const delta = String(ev.payload?.delta || '');
+        setMessagesForConv(targetConvId, (prev) =>
+          prev.map((m) =>
+            m.id === streamMsgId
+              ? { ...m, reasoning_summary: (m.reasoning_summary || '') + delta, streaming: true }
+              : m,
+          ),
+        );
+      } else if (ev.kind === 'folder_tree_artifact' && ev.payload?.tree) {
+        if (isForeground) {
+          setWorkspaceTree(ev.payload.tree as FolderTreeNode);
+        }
+        setMessagesForConv(targetConvId, (prev) =>
+          prev.map((m) => (m.id === streamMsgId ? { ...m, folder_tree: ev.payload.tree as any } : m)),
+        );
+      } else if (ev.kind === 'web_search_results' && Array.isArray(ev.payload?.citations)) {
+        const incoming = ev.payload.citations as SearchCitation[];
+        setMessagesForConv(targetConvId, (prev) =>
+          prev.map((m) => {
+            if (m.id !== streamMsgId) return m;
+            const existing = m.citations || [];
+            const seen = new Set(existing.map((c) => c.canonical_url));
+            const merged = [...existing];
+            for (const cit of incoming) {
+              if (!seen.has(cit.canonical_url)) {
+                seen.add(cit.canonical_url);
+                merged.push(cit);
+              }
+            }
+            return { ...m, citations: merged };
+          }),
+        );
+      } else if (ev.kind === 'file_opened' && ev.payload?.path) {
+        if (isForeground) {
+          const fp = String(ev.payload.path);
+          setActiveCodeFile(fp);
+          setAiHighlightRange({
+            start: Number(ev.payload.start_line || 1),
+            end: Number(ev.payload.end_line || 1),
+          });
+        }
+      } else if (ev.kind === 'file_changed' && ev.payload?.path) {
+        const fp = String(ev.payload.path);
+        setLastEditRunIdForConv(targetConvId, runId);
+        setChangedFilesForConv(targetConvId, (prev) => ({
+          ...prev,
+          [fp]: {
+            unifiedDiff: ev.payload.unified_diff ? String(ev.payload.unified_diff) : undefined,
+            addedLines: Number(ev.payload.added_lines ?? 0),
+            removedLines: Number(ev.payload.removed_lines ?? 0),
+            content: ev.payload.content !== undefined ? String(ev.payload.content) : undefined,
+          },
+        }));
+        if (isForeground) {
+          setActiveCodeFile(fp);
+          setCodePanelOpen(true);
+          setCodeRefreshNonce((n) => n + 1);
+          if (wsRootSnapshot) void refreshWorkspaceTree(apiClient, wsRootSnapshot);
+        }
+      } else if (ev.kind === 'file_deleted' && ev.payload?.path) {
+        const fp = String(ev.payload.path);
+        setLastEditRunIdForConv(targetConvId, runId);
+        setChangedFilesForConv(targetConvId, (prev) => {
+          const copy = { ...prev };
+          delete copy[fp];
+          return copy;
+        });
+        if (isForeground) {
+          setCodeRefreshNonce((n) => n + 1);
+          if (wsRootSnapshot) void refreshWorkspaceTree(apiClient, wsRootSnapshot);
+        }
+      } else if (ev.kind === 'plan_updated' && Array.isArray(ev.payload?.steps)) {
+        setPlansForConv(targetConvId, ev.payload.steps as PlanStepItem[]);
+      } else if (ev.kind === 'council_round') {
+        const roundNum = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
+        const phaseStr = ev.payload?.phase ? String(ev.payload.phase) : '';
+        const hasMemberCard = Boolean(
+          ev.payload?.task_id ||
+            ev.payload?.bot_name ||
+            ev.payload?.bot_slug ||
+            ev.payload?.report ||
+            ev.payload?.argument,
+        );
+        setCouncilModeForConv(targetConvId, true);
+        if (phaseStr) {
+          setRunStatusForConv(targetConvId, (cur) => ({
+            ...cur,
+            text: `Council Round ${roundNum ?? ''}: ${phaseStr}`.trim(),
+          }));
+        }
+        if (hasMemberCard) {
+          const tid = String(ev.payload?.task_id || `council_${ev.seq}`);
+          const bSlug = String(ev.payload?.bot_slug || ev.agent_id || 'council');
+          const bName = String(ev.payload?.bot_name || ev.agent_id || bSlug);
+          const goalStr = String(ev.payload?.goal || ev.payload?.topic || ev.summary || '');
+          const repText =
+            ev.payload?.report || ev.payload?.argument
+              ? String(ev.payload?.report || ev.payload?.argument)
+              : undefined;
+          setSubagentsForConv(targetConvId, (prev) => [
+            ...prev.filter((s) => s.task_id !== tid),
+            {
+              task_id: tid,
+              bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
+              bot_slug: bSlug,
+              bot_name: bName,
+              caller_bot_name: ev.payload?.caller_bot_name ? String(ev.payload.caller_bot_name) : 'Council',
+              delegated_goal: goalStr,
+              goal: goalStr,
+              joined_notice: `${bName} joined Council Debate`,
+              status: repText ? 'completed' : 'running',
+              round: roundNum,
+              stance: ev.payload?.stance ? String(ev.payload.stance) : phaseStr || undefined,
+              report: repText,
+            },
+          ]);
+        }
+      } else if (ev.kind === 'council_verdict') {
+        const verdictText = String(ev.payload?.verdict || ev.payload?.content || ev.summary || '');
+        setCouncilModeForConv(targetConvId, true);
+        if (verdictText) setVerdictsForConv(targetConvId, verdictText);
+      } else if (ev.kind === 'subagent_started') {
+        const roundVal = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
+        const rawName =
+          ev.payload?.bot_name || ev.payload?.member
+            ? String(ev.payload?.bot_name || ev.payload?.member)
+            : undefined;
+        const bSlug = String(
+          ev.payload?.bot_slug ||
+            (rawName ? rawName.toLowerCase().replace(/\s+/g, '_') : 'worker'),
+        );
+        const bName = rawName || bSlug;
+        const tid = String(
+          ev.payload?.task_id ||
+            (ev.payload?.bot_id
+              ? `council_${ev.payload.bot_id}_r${roundVal ?? 1}`
+              : rawName
+                ? `council_${bSlug}_r${roundVal ?? 1}`
+                : ev.seq),
+        );
+        const goalStr = String(ev.payload?.delegated_goal || ev.payload?.goal || ev.summary || '');
+        const normGoal = goalStr.trim().toLowerCase().slice(0, 120);
+        setSubagentsForConv(targetConvId, (prev) => [
+          ...prev.filter(
+            (s) =>
+              s.task_id !== tid &&
+              !(
+                s.bot_slug?.toLowerCase() === bSlug.toLowerCase() &&
+                (s.delegated_goal || s.goal || '').trim().toLowerCase().slice(0, 120) === normGoal &&
+                s.round === roundVal
+              ),
+          ),
+          {
+            task_id: tid,
+            bot_id: ev.payload?.bot_id ? String(ev.payload.bot_id) : null,
+            bot_slug: bSlug,
+            bot_name: bName,
+            caller_bot_id: ev.payload?.caller_bot_id ? String(ev.payload.caller_bot_id) : null,
+            caller_bot_name: ev.payload?.caller_bot_name
+              ? String(ev.payload.caller_bot_name)
+              : roundVal !== undefined
+                ? 'Council'
+                : null,
+            delegated_goal: goalStr,
+            goal: goalStr,
+            joined_notice: ev.payload?.joined_notice
+              ? String(ev.payload.joined_notice)
+              : `${bName} joined the conversation`,
+            status: 'running',
+            round: roundVal,
+            stance: ev.payload?.stance ? String(ev.payload.stance) : undefined,
+          },
+        ]);
+      } else if (ev.kind === 'subagent_completed') {
+        const roundVal = typeof ev.payload?.round === 'number' ? ev.payload.round : undefined;
+        const rawName =
+          ev.payload?.bot_name || ev.payload?.member
+            ? String(ev.payload?.bot_name || ev.payload?.member)
+            : undefined;
+        const rawBotId = ev.payload?.bot_id ? String(ev.payload.bot_id) : null;
+        const bSlug = String(
+          ev.payload?.bot_slug ||
+            (rawName ? rawName.toLowerCase().replace(/\s+/g, '_') : 'worker'),
+        );
+        const bName = rawName || undefined;
+        const tid = String(
+          ev.payload?.task_id ||
+            (rawBotId
+              ? `council_${rawBotId}_r${roundVal ?? 1}`
+              : rawName
+                ? `council_${bSlug}_r${roundVal ?? 1}`
+                : `subagent_${ev.seq}`),
+        );
+        const repText =
+          ev.payload?.report || ev.payload?.summary || ev.payload?.preview
+            ? String(ev.payload?.report || ev.payload?.summary || ev.payload?.preview)
+            : undefined;
+        const goalStr = String(ev.payload?.delegated_goal || ev.payload?.goal || '');
+        const callerId = ev.payload?.caller_bot_id ? String(ev.payload.caller_bot_id) : null;
+        const callerName = ev.payload?.caller_bot_name
+          ? String(ev.payload.caller_bot_name)
+          : roundVal !== undefined
+            ? 'Council'
+            : null;
+        const joinedNotice = ev.payload?.joined_notice
+          ? String(ev.payload.joined_notice)
+          : `${bName || bSlug} joined the conversation`;
+        const stanceVal = ev.payload?.stance ? String(ev.payload.stance) : undefined;
+        setSubagentsForConv(targetConvId, (prev) => {
+          const exactIdx = prev.findIndex((s) => s.task_id === tid);
+          const fallbackIdx =
+            exactIdx >= 0
+              ? exactIdx
+              : prev.findIndex(
+                  (s) =>
+                    s.status === 'running' &&
+                    s.bot_slug?.toLowerCase() === bSlug.toLowerCase() &&
+                    s.round === roundVal,
+                );
+          if (fallbackIdx >= 0) {
+            return prev.map((s, idx) =>
+              idx === fallbackIdx
+                ? {
+                    ...s,
+                    status: 'completed',
+                    bot_name: bName || s.bot_name,
+                    caller_bot_id: callerId ?? s.caller_bot_id,
+                    caller_bot_name: callerName ?? s.caller_bot_name,
+                    delegated_goal: goalStr || s.delegated_goal,
+                    goal: goalStr || s.goal,
+                    joined_notice: joinedNotice || s.joined_notice,
+                    evidence_count: Number(ev.payload?.evidence_count ?? 0),
+                    report: repText ?? s.report,
+                    round: roundVal ?? s.round,
+                    stance: stanceVal ?? s.stance,
+                  }
+                : s,
+            );
+          }
+          return [
+            ...prev,
+            {
+              task_id: tid,
+              bot_id: rawBotId,
+              bot_slug: bSlug,
+              bot_name: bName || bSlug,
+              caller_bot_id: callerId,
+              caller_bot_name: callerName,
+              delegated_goal: goalStr,
+              goal: goalStr,
+              joined_notice: joinedNotice,
+              status: 'completed',
+              evidence_count: Number(ev.payload?.evidence_count ?? 0),
+              report: repText,
+              round: roundVal,
+              stance: stanceVal,
+            },
+          ];
+        });
+        const wReport: WorkerReportItem = {
+          task_id: tid,
+          bot_id: rawBotId,
+          bot_slug: bSlug,
+          bot_name: bName || bSlug,
+          caller_bot_id: callerId,
+          caller_bot_name: callerName,
+          delegated_goal: goalStr,
+          goal: goalStr,
+          joined_notice: joinedNotice,
+          status: 'completed',
+          report: repText,
+          summary: repText,
+          evidence_count: Number(ev.payload?.evidence_count ?? 0),
+          round: roundVal,
+          stance: stanceVal,
+        };
+        setMessagesForConv(targetConvId, (prev) =>
+          prev.map((m) =>
+            m.id === streamMsgId
+              ? {
+                  ...m,
+                  worker_reports: [
+                    ...(m.worker_reports || []).filter((r) => r.task_id !== tid),
+                    wReport,
+                  ],
+                }
+              : m,
+          ),
+        );
+      } else if (ev.kind === 'turn_thinking' || ev.kind === 'turn_started') {
+        const p = ev.payload || {};
+        if (p.model || p.model_id || p.reasoning_effort || p.adaptive_mode !== undefined || typeof p.tokens_per_sec === 'number') {
+          setRunTelemetryByMsgId((prev) => {
+            const cur = prev[streamMsgId] || { startedAtMs: Date.now(), steps: [] };
+            return {
+              ...prev,
+              [streamMsgId]: {
+                ...cur,
+                startedAtMs: cur.startedAtMs ?? Date.now(),
+                modelId: (p.model_id || p.model || cur.modelId) as string | null,
+                reasoningEffort: (p.reasoning_effort || cur.reasoningEffort) as string | null,
+                adaptiveMode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : cur.adaptiveMode,
+                tokensPerSec: typeof p.tokens_per_sec === 'number' ? p.tokens_per_sec : cur.tokensPerSec,
+                ttftMs: typeof p.ttft_ms === 'number' ? p.ttft_ms : cur.ttftMs,
+              },
+            };
+          });
+        }
+        // Never overwrite 'waiting' or 'waiting_handover' or 'waiting_choice' on turn_thinking/turn_started
+        setRunStatusForConv(targetConvId, (cur) =>
+          cur.state === 'waiting' || cur.state === 'waiting_handover' || cur.state === 'waiting_choice'
+            ? cur
+            : { ...cur, state: 'running' },
+        );
+      } else if (ev.kind === 'step_completed' || ev.kind === 'run_telemetry') {
+        const p = ev.payload || {};
+        setRunTelemetryByMsgId((prev) => {
+          const cur = prev[streamMsgId] || { startedAtMs: Date.now(), steps: [] };
+          const stepIdx = typeof p.step_index === 'number' ? p.step_index : cur.steps.length;
+          const nextStep: ThinkingStepTelemetry = {
+            step_index: stepIdx,
+            model: (p.model || p.model_id || cur.modelId || null) as string | null,
+            reasoning_effort: (p.reasoning_effort || cur.reasoningEffort || null) as string | null,
+            adaptive_mode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : cur.adaptiveMode,
+            tokens_per_sec: typeof p.tokens_per_sec === 'number' ? p.tokens_per_sec : null,
+            ttft_ms: typeof p.ttft_ms === 'number' ? p.ttft_ms : null,
+            thinking_ms: typeof p.thinking_ms === 'number' ? p.thinking_ms : null,
+            llm_ms: typeof p.llm_ms === 'number' ? p.llm_ms : null,
+            tool_ms: typeof p.tool_ms === 'number' ? p.tool_ms : null,
+            total_ms: typeof p.total_ms === 'number' ? p.total_ms : null,
+            usage: p.usage || null,
+          };
+          const filtered = cur.steps.filter((s) => s.step_index !== stepIdx);
+          return {
+            ...prev,
+            [streamMsgId]: {
+              ...cur,
+              modelId: nextStep.model ?? cur.modelId,
+              reasoningEffort: nextStep.reasoning_effort ?? cur.reasoningEffort,
+              adaptiveMode: nextStep.adaptive_mode ?? cur.adaptiveMode,
+              tokensPerSec: nextStep.tokens_per_sec ?? cur.tokensPerSec,
+              ttftMs: nextStep.ttft_ms ?? cur.ttftMs,
+              thinkingMs: nextStep.thinking_ms ?? cur.thinkingMs,
+              llmMs: nextStep.llm_ms ?? cur.llmMs,
+              toolMs: nextStep.tool_ms ?? cur.toolMs,
+              totalMs: nextStep.total_ms ?? cur.totalMs,
+              usage: nextStep.usage ?? cur.usage,
+              steps: [...filtered, nextStep],
+            },
+          };
+        });
+      } else if (
+        ev.kind === 'tool_started' ||
+        ev.kind === 'tool_completed' ||
+        ev.kind === 'tool_failed' ||
+        ev.kind === 'terminal_result' ||
+        ev.kind === 'approval_resolved' ||
+        ev.kind === 'approval_decided'
+      ) {
+        if (
+          ev.kind === 'tool_started' ||
+          ev.kind === 'tool_completed' ||
+          ev.kind === 'approval_resolved' ||
+          ev.kind === 'approval_decided'
+        ) {
+          const currAppr = pendingApprovalByConvRef.current[targetConvId] ?? null;
+          if (currAppr && (!ev.tool_call_id || currAppr.tool_call_id === ev.tool_call_id)) {
+            setPendingApprovalForConv(targetConvId, null);
+            setRunStatusForConv(targetConvId, (cur) =>
+              cur.state === 'waiting' ? { ...cur, state: 'running' } : cur,
+            );
+          }
+        }
+        const rawExit = ev.payload?.exit_code ?? (ev.payload?.result as any)?.exit_code;
+        const exitCode = rawExit !== undefined && rawExit !== null ? Number(rawExit) : NaN;
+        if (Number.isFinite(exitCode) && exitCode !== 0) {
+          const outStr = String(
+            ev.payload?.full_log ||
+              ev.payload?.stderr ||
+              ev.payload?.output ||
+              (ev.payload?.result as any)?.full_log ||
+              (ev.payload?.result as any)?.stderr ||
+              ev.summary ||
+              'Terminal command failed',
+          );
+          const cmdStr = String(ev.payload?.command || ev.payload?.executable || 'command');
+          setFailedTermForConv(targetConvId, { exitCode, command: cmdStr, output: outStr });
+        } else if (Number.isFinite(exitCode) && exitCode === 0) {
+          setFailedTermForConv(targetConvId, null);
+        } else if (
+          (ev.kind === 'tool_completed' || ev.kind === 'tool_failed') &&
+          ev.payload?.tool === 'terminal_exec' &&
+          ev.artifact_id
+        ) {
+          const artId = ev.artifact_id;
+          const cmdStr = String(ev.payload?.command || ev.summary || 'terminal_exec');
+          void apiClient
+            .req<{ artifact?: { content_text?: string; summary?: string } }>(
+              `/api/artifacts/${encodeURIComponent(artId)}`,
+            )
+            .then((artRes) => {
+              const txt = String(artRes?.artifact?.content_text || artRes?.artifact?.summary || '');
+              const summaryText = `${ev.summary || ''} ${artRes?.artifact?.summary || ''}`;
+              const exitMatch = /exit(?:\s+code)?[:\s]+(\d+)/i.exec(`${summaryText}\n${txt}`);
+              const parsedExit = exitMatch ? Number(exitMatch[1]) : NaN;
+              const stderrSec = /=== STDERR ===\r?\n([\s\S]*)$/i.exec(txt)?.[1]?.trim() || '';
+              const hasFailure =
+                ev.kind === 'tool_failed' ||
+                (Number.isFinite(parsedExit) && parsedExit !== 0) ||
+                Boolean(stderrSec && /(?:error|fail|exception|traceback|assertion|not found)/i.test(stderrSec));
+              if (hasFailure) {
+                setFailedTermForConv(targetConvId, {
+                  exitCode: Number.isFinite(parsedExit) && parsedExit !== 0 ? parsedExit : 1,
+                  command: cmdStr,
+                  output: txt || ev.summary || 'Terminal command failed',
+                });
+              } else if (parsedExit === 0) {
+                setFailedTermForConv(targetConvId, null);
+              }
+            })
+            .catch(() => {});
+        }
+      } else if (ev.kind === 'browser_handover_required') {
+        const handover: PendingBrowserHandover = {
+          run_id: String(ev.payload?.run_id || ev.run_id || runId),
+          url: ev.payload?.url ? String(ev.payload.url) : undefined,
+          reason: String(
+            ev.payload?.reason || ev.summary || 'Interactive browser login / CAPTCHA / 2FA required',
+          ),
+          challenge: ev.payload?.challenge ? String(ev.payload.challenge) : undefined,
+          message: ev.payload?.message ? String(ev.payload.message) : undefined,
+        };
+        if (ev.payload?.profile_id) {
+          setSelectedBrowserProfileId(String(ev.payload.profile_id));
+        }
+        setPendingHandoverForConv(targetConvId, handover);
+        setRunStatusForConv(targetConvId, {
+          state: 'waiting_handover',
+          text: handover.reason || 'Waiting for browser handover',
+        });
+        if (isForeground) {
+          setBrowserDockOpen(true);
+        } else {
+          const convTitle =
+            conversationsRef.current.find((c) => c.id === targetConvId)?.title || 'Background Chat';
+          setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'waiting_handover' }));
+          setBgNotifications((prev) => [
+            ...prev.filter((n) => n.convId !== targetConvId),
+            {
+              convId: targetConvId,
+              title: convTitle,
+              status: 'waiting_handover',
+              preview: handover.reason,
+            },
+          ]);
+        }
+      } else if (ev.kind === 'browser_handover_resumed') {
+        setPendingHandoverForConv(targetConvId, null);
+        setRunStatusForConv(targetConvId, (cur) => ({
+          state: cur.state === 'waiting_handover' ? 'running' : cur.state,
+          text: String(ev.summary || 'Browser handover resumed'),
+        }));
+        if (!isForeground) {
+          setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'running' }));
+        }
+      } else if (ev.kind === 'action_frame') {
+        const rawFrame = (ev.payload?.frame || ev.payload || {}) as Record<string, any>;
+        const aid = String(
+          rawFrame.artifact_id ||
+            ev.artifact_id ||
+            rawFrame.id ||
+            `frame_${ev.run_id}_${ev.seq}`,
+        );
+        const frame: ActionFrameItem = {
+          artifact_id: aid,
+          label: String(rawFrame.label || rawFrame.summary || ev.summary || 'action_frame'),
+          mime_type: String(rawFrame.mime_type || 'image/png'),
+          size_bytes: Number(rawFrame.size_bytes ?? 0),
+          timestamp: String(rawFrame.timestamp || ev.timestamp || new Date().toISOString()),
+          raw_url: String(
+            rawFrame.raw_url ||
+              rawFrame.screenshot_url ||
+              `/api/artifacts/${encodeURIComponent(aid)}/raw`,
+          ),
+        };
+        setFilmstripForConv(targetConvId, (prev) =>
+          prev.some((f) => f.artifact_id === frame.artifact_id)
+            ? prev
+            : [...prev, frame],
+        );
+      } else if (ev.kind === 'run_queued') {
+        void apiClient
+          .getRunQueue(targetConvId)
+          .then((res) => {
+            if (Array.isArray(res?.queue)) {
+              setQueuedRunsForConv(targetConvId, res.queue);
+            }
+          })
+          .catch(() => {});
+      } else if (ev.kind === 'run_undone') {
+        const revertedRaw = Array.isArray(ev.payload?.reverted)
+          ? (ev.payload.reverted as unknown[])
+          : [];
+        if (revertedRaw.length > 0) {
+          setChangedFilesForConv(targetConvId, (prev) => {
+            const copy = { ...prev };
+            for (const item of revertedRaw) {
+              const p = typeof item === 'string' ? item : String((item as any)?.path || '');
+              if (p) delete copy[p];
+            }
+            return copy;
+          });
+        }
+        if (isForeground) {
+          setCodeRefreshNonce((n) => n + 1);
+          if (wsRootSnapshot) void refreshWorkspaceTree(apiClient, wsRootSnapshot);
+        }
+      } else if (ev.kind === 'computer_updated') {
+        void apiClient.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+      } else if (ev.kind === 'policy_updated') {
+        setRunStatusForConv(targetConvId, (cur) => ({ ...cur, text: ev.summary }));
+        const nextPerm = String(ev.payload?.permission_profile || '');
+        if (nextPerm === 'auto_approve' || nextPerm === 'full_access') {
+          setPendingApprovalForConv(targetConvId, null);
+          setRunStatusForConv(targetConvId, (cur) => ({ ...cur, state: 'running' }));
+        }
+      } else if (ev.kind === 'skills_loaded') {
+        setRunStatusForConv(targetConvId, (cur) => ({ ...cur, text: ev.summary }));
+        const loaded = Array.isArray(ev.payload?.skills)
+          ? (ev.payload.skills as string[]).map((x) => String(x))
+          : [];
+        const skillBytes = Number(ev.payload?.skills_bytes ?? ev.payload?.bytes ?? 0);
+        setLoadedSkillsForConv(targetConvId, (prev) => ({
+          skills: loaded.length > 0 ? Array.from(new Set([...prev.skills, ...loaded])) : prev.skills,
+          bytes:
+            Number.isFinite(skillBytes) && skillBytes > 0 ? prev.bytes + skillBytes : prev.bytes,
+        }));
+      } else if (ev.kind === 'approval_required') {
+        const appr = ev.payload as unknown as ApprovalRequestPayload;
+        if (!appr?.status || appr.status === 'pending') {
+          setPendingApprovalForConv(targetConvId, appr);
+          setRunStatusForConv(targetConvId, (cur) => ({ ...cur, state: 'waiting' }));
+          if (!isForeground) {
+            const convTitle =
+              conversationsRef.current.find((c) => c.id === targetConvId)?.title ||
+              'Background Chat';
+            setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'waiting_approval' }));
+            setBgNotifications((prev) => [
+              ...prev.filter((n) => n.convId !== targetConvId),
+              {
+                convId: targetConvId,
+                title: convTitle,
+                status: 'waiting_approval',
+                preview: 'Action waiting for your approval',
+              },
+            ]);
+          }
+        }
+      } else if (ev.kind === 'user_choice_requested') {
+        const choicePayload = ev.payload as unknown as UserChoiceRequestPayload;
+        if (choicePayload?.choice_id) {
+          setPendingChoiceForConv(targetConvId, choicePayload);
+          setRunStatusForConv(targetConvId, {
+            state: 'waiting_choice',
+            text: choicePayload.title || 'Waiting for your choice',
+          });
+          if (!isForeground) {
+            const convTitle =
+              conversationsRef.current.find((c) => c.id === targetConvId)?.title ||
+              'Background Chat';
+            setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'waiting_choice' }));
+            setBgNotifications((prev) => [
+              ...prev.filter((n) => n.convId !== targetConvId),
+              {
+                convId: targetConvId,
+                title: convTitle,
+                status: 'waiting_choice',
+                preview: choicePayload.question || 'Bot is waiting for your choice',
+              },
+            ]);
+          }
+        }
+      } else if (ev.kind === 'user_choice_resolved') {
+        setPendingChoiceForConv(targetConvId, null);
+        setRunStatusForConv(targetConvId, (cur) => ({
+          state: cur.state === 'waiting_choice' ? 'running' : cur.state,
+          text: String(ev.summary || 'Choice submitted — continuing...'),
+        }));
+        if (!isForeground) {
+          setConvBadgeMap((prev) => ({ ...prev, [targetConvId]: 'running' }));
+        }
+      } else if (ev.kind === 'run_completed') {
+        const finalContent = String(ev.payload?.content || '');
+        const finalReason = ev.payload?.reasoning_summary ? String(ev.payload.reasoning_summary) : null;
+        const finalCitations = Array.isArray(ev.payload?.citations)
+          ? (ev.payload.citations as SearchCitation[])
+          : undefined;
+        const finalReports = Array.isArray(ev.payload?.worker_reports)
+          ? (ev.payload.worker_reports as WorkerReportItem[])
+          : undefined;
+        const p = ev.payload || {};
+        const finalMsgId = ev.payload?.message_id ? String(ev.payload.message_id) : streamMsgId;
+        setRunTelemetryByMsgId((prev) => {
+          const cur = prev[streamMsgId] || { steps: [] };
+          const elapsedFallback =
+            typeof cur.startedAtMs === 'number' ? Math.max(0, Date.now() - cur.startedAtMs) : null;
+          const merged = {
+            ...cur,
+            modelId: (p.model_id || p.model || cur.modelId || null) as string | null,
+            reasoningEffort: (p.reasoning_effort || cur.reasoningEffort || null) as string | null,
+            adaptiveMode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : cur.adaptiveMode,
+            tokensPerSec:
+              typeof p.tokens_per_sec === 'number' ? p.tokens_per_sec : cur.tokensPerSec ?? null,
+            ttftMs: typeof p.ttft_ms === 'number' ? p.ttft_ms : cur.ttftMs ?? null,
+            thinkingMs: typeof p.thinking_ms === 'number' ? p.thinking_ms : cur.thinkingMs ?? null,
+            llmMs: typeof p.llm_ms === 'number' ? p.llm_ms : cur.llmMs ?? null,
+            toolMs: typeof p.tool_ms === 'number' ? p.tool_ms : cur.toolMs ?? null,
+            totalMs:
+              typeof p.total_ms === 'number'
+                ? p.total_ms
+                : cur.totalMs ?? elapsedFallback,
+            usage: p.usage || cur.usage || null,
+          };
+          return {
+            ...prev,
+            [streamMsgId]: merged,
+            [finalMsgId]: merged,
+          };
+        });
+        setMessagesForConv(targetConvId, (prev) =>
+          prev.map((m) =>
+            m.id === streamMsgId
+              ? {
+                  ...m,
+                  id: ev.payload?.message_id ? String(ev.payload.message_id) : m.id,
+                  content: finalContent || m.content,
+                  reasoning_summary:
+                    finalReason && finalReason.trim().length >= (m.reasoning_summary?.trim().length ?? 0)
+                      ? finalReason
+                      : m.reasoning_summary || finalReason || null,
+                  citations: finalCitations && finalCitations.length > 0 ? finalCitations : m.citations,
+                  worker_reports: finalReports && finalReports.length > 0 ? finalReports : m.worker_reports,
+                  model_id: (p.model_id || p.model || m.model_id || null) as string | null,
+                  reasoning_effort: (p.reasoning_effort || m.reasoning_effort || null) as string | null,
+                  adaptive_mode: p.adaptive_mode !== undefined ? Boolean(p.adaptive_mode) : m.adaptive_mode,
+                  tokens_per_sec: typeof p.tokens_per_sec === 'number' ? p.tokens_per_sec : m.tokens_per_sec,
+                  ttft_ms: typeof p.ttft_ms === 'number' ? p.ttft_ms : m.ttft_ms,
+                  thinking_ms: typeof p.thinking_ms === 'number' ? p.thinking_ms : m.thinking_ms,
+                  llm_ms: typeof p.llm_ms === 'number' ? p.llm_ms : m.llm_ms,
+                  tool_ms: typeof p.tool_ms === 'number' ? p.tool_ms : m.tool_ms,
+                  total_ms: typeof p.total_ms === 'number' ? p.total_ms : m.total_ms,
+                  usage: p.usage || m.usage || null,
+                  streaming: false,
+                }
+              : m,
+          ),
+        );
+        if (!ev.payload?.message_id) {
+          void apiClient
+            .req<{ messages: ChatMessage[] }>(`/api/conversations/${targetConvId}/messages`)
+            .then((msgRes) => {
+              const fetched = msgRes?.messages || [];
+              const lastAsstIdx = (() => {
+                for (let i = fetched.length - 1; i >= 0; i--) {
+                  if (fetched[i].role === 'assistant') return i;
+                }
+                return -1;
+              })();
+              const lastAsst = lastAsstIdx >= 0 ? fetched[lastAsstIdx] : undefined;
+              const prevUser =
+                lastAsstIdx > 0 && fetched[lastAsstIdx - 1]?.role === 'user'
+                  ? fetched[lastAsstIdx - 1]
+                  : undefined;
+              if (lastAsst?.id) {
+                setRunTelemetryByMsgId((prev) => {
+                  const cur = prev[streamMsgId] || prev[lastAsst.id];
+                  if (!cur) return prev;
+                  return {
+                    ...prev,
+                    [lastAsst.id]: {
+                      ...cur,
+                      modelId: cur.modelId || lastAsst.model_id || null,
+                      reasoningEffort: cur.reasoningEffort || lastAsst.reasoning_effort || null,
+                    },
+                  };
+                });
+                setMessagesForConv(targetConvId, (prev) => {
+                  const alreadyHasAsstId = prev.some((x) => x.id === lastAsst.id);
+                  const alreadyHasUserId = prevUser?.id ? prev.some((x) => x.id === prevUser.id) : true;
+                  const streamIdx = prev.findIndex((m) => m.id === streamMsgId);
+                  return prev.map((m, idx) => {
+                    if (m.id === streamMsgId) {
+                      return {
+                        ...m,
+                        id: alreadyHasAsstId ? m.id : lastAsst.id,
+                        model_id: m.model_id || lastAsst.model_id || null,
+                        reasoning_effort: m.reasoning_effort || lastAsst.reasoning_effort || null,
+                        worker_reports:
+                          lastAsst.worker_reports && lastAsst.worker_reports.length > 0
+                            ? lastAsst.worker_reports
+                            : m.worker_reports,
+                      };
+                    }
+                    if (
+                      prevUser?.id &&
+                      !alreadyHasUserId &&
+                      streamIdx > 0 &&
+                      idx === streamIdx - 1 &&
+                      m.role === 'user' &&
+                      m.id.startsWith('u_')
+                    ) {
+                      return { ...m, id: prevUser.id };
+                    }
+                    return m;
+                  });
+                });
+              }
+            })
+            .catch(() => {});
+        }
+        handleTerminalRunOutcome(
+          apiClient,
+          runId,
+          targetConvId,
+          'completed',
+          wsRootSnapshot,
+          finalContent || 'Task completed',
+        );
+      } else if (ev.kind === 'run_failed' || ev.kind === 'run_canceled') {
+        const errMsg = ev.summary || (ev.kind === 'run_failed' ? 'Task failed' : 'Task stopped');
+        setMessagesForConv(targetConvId, (prev) =>
+          prev
+            .map((m) => (m.id === streamMsgId ? { ...m, streaming: false } : m))
+            .filter(
+              (m) =>
+                m.id !== streamMsgId ||
+                Boolean(
+                  m.content.trim() ||
+                    m.reasoning_summary?.trim() ||
+                    m.worker_reports?.length ||
+                    m.citations?.length ||
+                    m.folder_tree,
+                ),
+            ),
+        );
+        handleTerminalRunOutcome(
+          apiClient,
+          runId,
+          targetConvId,
+          ev.kind === 'run_failed' ? 'failed' : 'canceled',
+          wsRootSnapshot,
+          errMsg,
+        );
+      }
+    });
+    sseUnsubsByConvRef.current.set(targetConvId, unsub);
+  };
+
+  const handleCancelQueuedRun = async (runId: string, targetConvId = activeConvIdRef.current) => {
+    if (!client || !runId) return;
+    try {
+      await client.cancelQueuedRun(runId);
+      queuedUserMsgByRunRef.current.delete(runId);
+      setQueuedRunsForConv(targetConvId, (prev) => prev.filter((q) => q.run_id !== runId));
+      setRunStatusForConv(targetConvId, (cur) => ({
+        ...cur,
+        text: 'Queued task canceled',
+      }));
+    } catch (err: any) {
+      setRunStatusForConv(targetConvId, (cur) => ({
+        ...cur,
+        text: `Cancel queue error: ${err?.message || 'Failed'}`,
+      }));
+    }
+  };
+
+  const handleSend = async (_ev?: unknown, overridePrompt?: string) => {
+    const sendingConvId = activeConvIdRef.current;
+    const convAttachments = attachmentsByConv[sendingConvId] ?? [];
+    const rawDraft = typeof overridePrompt === 'string' ? overridePrompt : currentDraft;
+    if (
+      !client ||
+      (!rawDraft.trim() && convAttachments.length === 0) ||
+      Boolean(inFlightCreateRunRef.current[sendingConvId])
+    ) {
+      return;
+    }
+    const trimmedDraft = rawDraft.trim();
+    if (/^\/compare(?:\s+|$)/i.test(trimmedDraft)) {
+      const arenaPrompt = trimmedDraft.replace(/^\/compare\s*/i, '').trim();
+      if (!arenaPrompt) {
+        setCurrentDraft('/compare ');
+        setComparePrompt('');
+        setView('compare');
+        setRunStatusText('Enter a prompt after /compare or click Run Compare in the Arena');
+        return;
+      }
+      setCurrentDraft('');
+      setComparePrompt(arenaPrompt);
+      setView('compare');
+      void runCompareArena(arenaPrompt);
+      return;
+    }
+    if (/^\/learn(?:\s+|$)/i.test(trimmedDraft)) {
+      const rawRule = trimmedDraft.replace(/^\/learn\s*/i, '').trim();
+      if (!rawRule) {
+        setCurrentDraft('/learn ');
+        setRunStatusText('Type a persistent rule after /learn to save to Memory Brain');
+        return;
+      }
+      const globalMatch = /^global\s*:\s*([\s\S]+)$/i.exec(rawRule);
+      const workspaceMatch = /^workspace\s*:\s*([\s\S]+)$/i.exec(rawRule);
+      const useGlobal = Boolean(globalMatch) || (!workspaceMatch && !workspaceRoot);
+      const ruleText = (globalMatch?.[1] || workspaceMatch?.[1] || rawRule).trim();
+      if (!ruleText) {
+        setCurrentDraft('/learn ');
+        setRunStatusText('Type a persistent rule after /learn to save to Memory Brain');
+        return;
+      }
+      const risks = scanContentForRisks(ruleText);
+      if (risks.length > 0) {
+        setRunStatusState('error');
+        setRunStatusText(`Blocked saving secret to Memory Brain (${risks[0].label}).`);
+        return;
+      }
+      try {
+        await client.saveMemory({
+          scope: useGlobal ? 'global' : 'workspace',
+          workspace_root: !useGlobal && workspaceRoot ? workspaceRoot : undefined,
+          key: ruleText.slice(0, 48),
+          title: ruleText.slice(0, 48),
+          value: ruleText,
+          content: ruleText,
+        });
+        setCurrentDraft('');
+        setRunStatusState('idle');
+        setRunStatusText(`Saved rule to Memory Brain: "${ruleText.slice(0, 60)}"`);
+      } catch (err: any) {
+        setRunStatusState('error');
+        setRunStatusText(`Memory save error: ${err?.message || 'Failed'}`);
+      }
+      return;
+    }
+    if (selectedProviderId === 'gemini_studio' && !googleAuthStatus?.signed_in) {
+      setRunStatusState('error');
+      setRunStatusText('Sign in with Google before running Gemini 4 models.');
+      setShowGoogleAuthModal(true);
+      return;
+    }
+
+    const lowerTrim = trimmedDraft.toLowerCase();
+    if (lowerTrim === '/computer') {
+      setCurrentDraft('');
+      setComputerMode(true);
+      setExecutionMode('execute');
+      if (client) {
+        void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+      }
+      setRunStatusText('Bot Computer Use (Blue Screen) active — enter a goal to control');
+      window.setTimeout(() => composerInputRef.current?.focus(), 20);
+      return;
+    }
+    if (lowerTrim === '/full') {
+      setCurrentDraft('');
+      handleChangePermissionProfile('full_access');
+      return;
+    }
+    if (lowerTrim === '/auto') {
+      setCurrentDraft('');
+      handleChangePermissionProfile('auto_approve');
+      return;
+    }
+    if (lowerTrim === '/ask') {
+      setCurrentDraft('');
+      handleChangePermissionProfile('ask_every_time');
+      return;
+    }
+
+    const parsed = parseComposerSlashModes(trimmedDraft, {
+      executionMode,
+      permissionProfile,
+      goalMode,
+      boostMode,
+      teamworkMode,
+      swarmMode,
+      councilMode,
+      nightshiftMode,
+      browserMode,
+      computerMode,
+      autoVerify,
+    });
+
+    if (parsed.matchedTokens.length > 0) {
+      setExecutionMode(parsed.executionMode);
+      if (parsed.permissionProfile !== permissionProfile) {
+        handleChangePermissionProfile(parsed.permissionProfile);
+      }
+      setGoalMode(parsed.goalMode);
+      setBoostMode(parsed.boostMode);
+      setTeamworkMode(parsed.teamworkMode);
+      setSwarmMode(parsed.swarmMode);
+      setCouncilMode(parsed.councilMode);
+      setNightshiftMode(parsed.nightshiftMode);
+      setBrowserMode(parsed.browserMode);
+      if (parsed.browserMode) {
+        setBrowserDockOpen(true);
+      }
+      setComputerMode(parsed.computerMode);
+      setAutoVerify(parsed.autoVerify);
+
+      if (!parsed.cleanedPrompt && convAttachments.length === 0) {
+        setCurrentDraft('');
+        setRunStatusForConv(sendingConvId, (cur) => ({
+          ...cur,
+          text: `Activated ${parsed.matchedTokens.join(' ')}`,
+        }));
+        return;
+      }
+    }
+
+    const promptText =
+      parsed.cleanedPrompt || 'Explain the attached image(s) and help me with them.';
+    const isQueueSend = Boolean(activeRunIdByConvRef.current[sendingConvId]);
+
+    if (typeof overridePrompt !== 'string') {
+      setDraftByConv((prev) => ({ ...prev, [sendingConvId]: '' }));
+    }
+    const sentAtts = convAttachments.map((a) => ({
+      name: a.name,
+      size: a.size,
+      kind: a.kind,
+      mime_type: a.mime_type,
+      content: a.content,
+    }));
+    setCurrentAttachments([], sendingConvId);
+
+    const streamMsgId = `a_stream_${Date.now()}`;
+    const userMsg: ChatMessage = {
+      id: `u_${Date.now()}`,
+      role: 'user',
+      content: promptText,
+      attachments: sentAtts.map((a) => ({
+        name: a.name,
+        size: a.size,
+        kind: a.kind,
+        mime_type: a.mime_type,
+        preview_url: a.kind === 'image' ? a.content : undefined,
+      })),
+    };
+    const activeBotObj = bots.find((b) => b.id === selectedBotId) || bots[0];
+    const placeholderAssistant: ChatMessage = {
+      id: streamMsgId,
+      role: 'assistant',
+      content: '',
+      reasoning_summary: '',
+      streaming: true,
+      bot_id: activeBotObj?.id || selectedBotId,
+      bot_name: activeBotObj?.name || 'Gemini',
+      worker_reports: [],
+      citations: [],
+    };
+
+    const immediateTitle = promptText.replace(/\s+/g, ' ').trim().slice(0, 40) || 'New Chat';
+    const optimisticConv = {
+      id: sendingConvId,
+      title: immediateTitle,
+      bot_id: selectedBotId,
+      workspace_root: workspaceRoot,
+      provider_id: selectedProviderId,
+      model_id: selectedModelId,
+      message_count: 2,
+      updated_at: new Date().toISOString(),
+    };
+    unpersistedConvsRef.current.set(sendingConvId, optimisticConv);
+    pendingSendConvIdsRef.current.add(sendingConvId);
+
+    if (!isQueueSend) {
+      setMessagesForConv(sendingConvId, (prev) => [...prev, userMsg, placeholderAssistant]);
+      setConversations((prev) => {
+        const existing = prev.find((c) => c.id === sendingConvId);
+        if (!existing) {
+          return [optimisticConv, ...prev];
+        }
+        const updated = {
+          ...existing,
+          title:
+            String(existing.title || '').trim().toLowerCase() === 'new chat'
+              ? immediateTitle
+              : existing.title,
+          message_count: Number(existing.message_count ?? 0) + 2,
+          updated_at: optimisticConv.updated_at,
+        };
+        return [updated, ...prev.filter((c) => c.id !== sendingConvId)];
+      });
+      setEventsForConv(sendingConvId, []);
+      setPlansForConv(sendingConvId, []);
+      setSubagentsForConv(sendingConvId, []);
+      setVerdictsForConv(sendingConvId, null);
+      setFailedTermForConv(sendingConvId, null);
+      setPendingApprovalForConv(sendingConvId, null);
+      setPendingHandoverForConv(sendingConvId, null);
+      setPendingChoiceForConv(sendingConvId, null);
+      setRunStatusForConv(sendingConvId, {
+        state: 'running',
+        text: parsed.councilMode
+          ? 'Council Debate started...'
+          : parsed.goalMode
+            ? 'Goal Mode started...'
+            : 'Sending request...',
+      });
+    } else {
+      setRunStatusForConv(sendingConvId, (cur) => ({
+        ...cur,
+        text: 'Queueing follow-up task...',
+      }));
+    }
+
+    const pref = modelPrefs[selectedModelId];
+    const wsRootSnapshot = workspaceRoot;
+    const sendSeq = convSelectionSeqRef.current;
+    setSendingConvIdState(sendingConvId);
+
+    const createRunPromise = (async () => {
+      try {
+        const res = await client.req<{
+          run_id: string;
+          status?: string;
+          queued?: boolean;
+          queue_position?: number;
+          conversation_id?: string;
+          conversation?: any;
+          user_message?: ChatMessage;
+        }>('/api/runs', {
+          method: 'POST',
+          body: JSON.stringify({
+            conversation_id: sendingConvId,
+            workspace_root: wsRootSnapshot,
+            bot_id: selectedBotId,
+            execution_mode: parsed.executionMode,
+            permission_profile: parsed.permissionProfile,
+            provider_id: selectedProviderId,
+            model_id: selectedModelId,
+            user_prompt: promptText,
+            attachments: sentAtts,
+            async_mode: true,
+            temperature: pref?.temperature ?? null,
+            max_tokens: pref?.max_tokens ?? null,
+            reasoning_effort: reasoningEffort,
+            goal_mode: parsed.goalMode,
+            boost_mode: parsed.boostMode,
+            teamwork_mode: parsed.teamworkMode,
+            swarm_mode: parsed.swarmMode,
+            council_mode: parsed.councilMode,
+            nightshift_mode: parsed.nightshiftMode,
+            browser_mode: parsed.browserMode,
+            computer_mode: parsed.computerMode,
+            browser_profile_id: selectedBrowserProfileId || null,
+            auto_verify: parsed.autoVerify,
+            queue_if_busy: true,
+            isolate_worktree: Boolean(isolateWorktreeByConv[sendingConvId]),
+            worktree_path:
+              worktrees.find((w) => w.conversation_id === sendingConvId)?.worktree_path || undefined,
+          }),
+        });
+
+        const resolvedConvId = res.conversation_id || sendingConvId;
+        pendingSendConvIdsRef.current.delete(sendingConvId);
+
+        if (res.conversation) {
+          unpersistedConvsRef.current.set(resolvedConvId, res.conversation);
+          setConversations((prev) => {
+            const filtered = prev.filter((c) => c.id !== sendingConvId && c.id !== resolvedConvId);
+            return [res.conversation, ...filtered];
+          });
+        }
+        await refreshConversations(client);
+
+        const persistedUserMsg: ChatMessage = res.user_message?.id
+          ? res.user_message
+          : userMsg;
+
+        if (res.queued || String(res.status || '').toLowerCase() === 'queued') {
+          if (!isQueueSend) {
+            const cleanMsgs = (prev: ChatMessage[]) =>
+              prev.filter((m) => m.id !== streamMsgId && m.id !== userMsg.id);
+            setMessagesForConv(sendingConvId, cleanMsgs);
+            if (resolvedConvId !== sendingConvId) {
+              setMessagesForConv(resolvedConvId, cleanMsgs);
+            }
+          }
+          queuedUserMsgByRunRef.current.set(res.run_id, persistedUserMsg);
+          setQueuedRunsForConv(resolvedConvId, (prev) => {
+            if (prev.some((q) => q.run_id === res.run_id)) return prev;
+            return [
+              ...prev,
+              {
+                run_id: res.run_id,
+                conversation_id: resolvedConvId,
+                bot_id: selectedBotId,
+                goal: promptText,
+                position: res.queue_position ?? prev.length + 1,
+                queued_at: new Date().toISOString(),
+                status: 'queued',
+              },
+            ];
+          });
+          setRunStatusForConv(resolvedConvId, (cur) => ({
+            ...cur,
+            text: `Queued task (#${res.queue_position ?? 1}) behind active run`,
+          }));
+          if (!activeRunIdByConvRef.current[resolvedConvId]) {
+            const runsRes = await client.listConversationRuns(resolvedConvId).catch(() => ({ runs: [] as any[] }));
+            const activeServerRun = (runsRes.runs || []).find((r: any) =>
+              ['running', 'waiting', 'waiting_approval', 'waiting_handover', 'waiting_choice', 'retrying'].includes(
+                String(r.status || '').toLowerCase(),
+              ),
+            );
+            if (activeServerRun?.id) {
+              setActiveRunIdForConv(resolvedConvId, activeServerRun.id);
+              attachRunStream(
+                client,
+                activeServerRun.id,
+                resolvedConvId,
+                `a_stream_${activeServerRun.id}`,
+                0,
+                wsRootSnapshot,
+                0,
+              );
+            }
+          }
+          return;
+        }
+
+        if (isQueueSend) {
+          // Active run finished while POST was in flight, so backend started this one right away
+          setMessagesForConv(resolvedConvId, (prev) => [
+            ...prev,
+            persistedUserMsg,
+            placeholderAssistant,
+          ]);
+        } else if (res.user_message?.id) {
+          setMessagesForConv(sendingConvId, (prev) =>
+            prev.map((m) => (m.id === userMsg.id ? { ...m, id: res.user_message!.id } : m)),
+          );
+        }
+
+        if (resolvedConvId !== sendingConvId) {
+          unpersistedConvsRef.current.delete(sendingConvId);
+          setDraftByConv((prev) => {
+            if (!(sendingConvId in prev)) return prev;
+            const next = { ...prev };
+            if (!next[resolvedConvId]) next[resolvedConvId] = next[sendingConvId];
+            delete next[sendingConvId];
+            return next;
+          });
+          setAttachmentsByConv((prev) => {
+            if (!(sendingConvId in prev)) return prev;
+            const next = { ...prev };
+            if (!next[resolvedConvId]?.length) next[resolvedConvId] = next[sendingConvId];
+            delete next[sendingConvId];
+            return next;
+          });
+          setMessagesByConv((prev) => {
+            if (!(sendingConvId in prev)) return prev;
+            const next = { ...prev };
+            next[resolvedConvId] = next[sendingConvId];
+            delete next[sendingConvId];
+            messagesByConvRef.current = next;
+            return next;
+          });
+          if (activeConvIdRef.current === sendingConvId) {
+            activeConvIdRef.current = resolvedConvId;
+            setActiveConvId(resolvedConvId);
+          }
+        }
+
+        setActiveRunIdForConv(resolvedConvId, res.run_id);
+        setLastRunIdForConv(resolvedConvId, res.run_id);
+        attachRunStream(client, res.run_id, resolvedConvId, streamMsgId, 0, wsRootSnapshot, 0);
+
+        if (convSelectionSeqRef.current !== sendSeq || activeConvIdRef.current !== resolvedConvId) {
+          backgroundRunsRef.current.set(resolvedConvId, {
+            runId: res.run_id,
+            convId: resolvedConvId,
+            title: res.conversation?.title || immediateTitle,
+            status: 'running',
+          });
+          setConvBadgeMap((prev) => ({ ...prev, [resolvedConvId]: 'running' }));
+        }
+      } catch (err: any) {
+        pendingSendConvIdsRef.current.delete(sendingConvId);
+        unpersistedConvsRef.current.delete(sendingConvId);
+        if (!isQueueSend) {
+          setMessagesForConv(sendingConvId, (prev) => prev.filter((m) => m.id !== streamMsgId));
+          setRunStatusForConv(sendingConvId, {
+            state: 'error',
+            text: `Error: ${err.message}`,
+          });
+          setActiveRunIdForConv(sendingConvId, null);
+        } else {
+          setRunStatusForConv(sendingConvId, (cur) => ({
+            ...cur,
+            text: `Queue error: ${err.message}`,
+          }));
+        }
+        void refreshConversations(client);
+      } finally {
+        delete inFlightCreateRunRef.current[sendingConvId];
+        setSendingConvIdState((curr) => (curr === sendingConvId ? null : curr));
+      }
+    })();
+
+    inFlightCreateRunRef.current[sendingConvId] = createRunPromise;
+    await createRunPromise;
+  };
+
+  const handleStop = async () => {
+    const convId = activeConvIdRef.current;
+    const stoppingRunId = activeRunIdByConvRef.current[convId] || activeRunId;
+    if (!client || !stoppingRunId) return;
+    await client.req(`/api/runs/${stoppingRunId}/cancel`, { method: 'POST' }).catch(() => {});
+    setMessagesForConv(convId, (prev) =>
+      prev
+        .map((m) => (m.streaming ? { ...m, streaming: false } : m))
+        .filter(
+          (m) =>
+            m.role !== 'assistant' ||
+            Boolean(
+              m.content.trim() ||
+                m.reasoning_summary?.trim() ||
+                m.worker_reports?.length ||
+                m.citations?.length ||
+                m.folder_tree,
+            ),
+        ),
+    );
+    handleTerminalRunOutcome(client, stoppingRunId, convId, 'canceled', workspaceRoot, 'Canceled');
+  };
+
+  const handleApprovalDecision = async (approve: boolean, decisionScope?: ApprovalDecisionScope) => {
+    const convId = activeConvIdRef.current;
+    const current = pendingApprovalByConvRef.current[convId] || pendingApproval;
+    if (!client || !current) return;
+    setPendingApprovalForConv(convId, null);
+    setRunStatusForConv(convId, {
+      state: 'running',
+      text: approve ? 'Approved — executing...' : 'Rejected — notified agent...',
+    });
+    try {
+      const res = await client.decideApproval(current.id, {
+        approve,
+        approval_hash: current.approval_hash,
+        workspace_root: current.workspace_root,
+        ...(decisionScope ? { decision_scope: decisionScope } : {}),
+      });
+      if (!res.resumed_loop) {
+        setMessagesForConv(convId, (prev) => [
+          ...prev,
+          {
+            id: `appr_${Date.now()}`,
+            role: 'assistant',
+            content: approve
+              ? `Approved and executed:\n\`\`\`\n${res.execution_output || 'Completed'}\n\`\`\``
+              : 'Rejected by user. No files were modified on disk.',
+          },
+        ]);
+        handleTerminalRunOutcome(
+          client,
+          current.run_id || activeRunIdByConvRef.current[convId] || '',
+          convId,
+          approve ? 'completed' : 'canceled',
+          current.workspace_root || workspaceRootRef.current || null,
+          approve ? 'Approved and executed' : 'Rejected by user',
+        );
+      }
+    } catch (err: any) {
+      setRunStatusForConv(convId, { state: 'error', text: err.message });
+    }
+  };
+
+  const handleUserChoiceSubmit = async (payload: SubmitUserChoicePayload) => {
+    const convId = activeConvIdRef.current;
+    const current = pendingChoiceByConvRef.current[convId] || pendingChoice;
+    const targetRunId = current?.run_id || activeRunIdByConvRef.current[convId];
+    if (!client || !targetRunId) return;
+    setChoiceBusy(true);
+    try {
+      await client.submitUserChoice(targetRunId, payload);
+      setPendingChoiceForConv(convId, null);
+      setRunStatusForConv(convId, {
+        state: 'running',
+        text: 'Choice submitted — continuing...',
+      });
+    } catch (err: any) {
+      setRunStatusForConv(convId, { state: 'error', text: err.message });
+    } finally {
+      setChoiceBusy(false);
+    }
+  };
+
+  const resetRunModeToggles = () => {
+    setExecutionMode('execute');
+    setGoalMode(false);
+    setBoostMode(false);
+    setTeamworkMode(false);
+    setSwarmMode(false);
+    setCouncilMode(false);
+    setNightshiftMode(false);
+    setBrowserMode(false);
+    setComputerMode(false);
+    setAutoVerify(false);
+  };
+
+  const moveActiveRunToBackground = (convId: string) => {
+    const runningId = activeRunIdByConvRef.current[convId];
+    if (!runningId || !convId) return;
+    const convObj = conversationsRef.current.find((c) => c.id === convId);
+    const title = convObj?.title || 'Background Task';
+    const nextStatus = resolveBackgroundRunStatus({
+      hasPendingHandover: Boolean(pendingHandoverByConvRef.current[convId]),
+      hasPendingChoice: Boolean(pendingChoiceByConvRef.current[convId]),
+      hasPendingApproval: Boolean(pendingApprovalByConvRef.current[convId]),
+    });
+    backgroundRunsRef.current.set(convId, {
+      runId: runningId,
+      convId,
+      title,
+      status: nextStatus,
+    });
+    setConvBadgeMap((prev) => ({
+      ...prev,
+      [convId]: nextStatus,
+    }));
+  };
+
+  const handleNewChat = async () => {
+    if (!client || newChatInFlightRef.current) return;
+    convSelectionSeqRef.current += 1;
+    const prevConvId = activeConvIdRef.current;
+    moveActiveRunToBackground(prevConvId);
+    speakReqIdRef.current += 1;
+    stopActiveAudio();
+    setSpeakingMessageId(null);
+    const prevMsgs = messagesByConvRef.current[prevConvId] ?? [];
+    const hadActiveRun = Boolean(activeRunIdByConvRef.current[prevConvId]);
+    const hasUnpersistedMessages =
+      prevMsgs.length > 0 ||
+      hadActiveRun ||
+      pendingSendConvIdsRef.current.has(prevConvId) ||
+      unpersistedConvsRef.current.has(prevConvId);
+
+    resetRunModeToggles();
+    setSpeakingError(null);
+    setActiveCodeFile(null);
+    setAiHighlightRange(null);
+    setView('chat');
+
+    // Avoid duplicating empty "New Chat" entries if current chat or another unarchived chat is already empty
+    const currentConv = conversations.find((c) => c.id === prevConvId);
+    if (
+      !hasUnpersistedMessages &&
+      currentConv &&
+      !currentConv.archived_at &&
+      String(currentConv.title || '').trim().toLowerCase() === 'new chat' &&
+      Number(currentConv.message_count ?? 0) === 0
+    ) {
+      void refreshConversations(client);
+      return;
+    }
+
+    const existingEmpty = !hasUnpersistedMessages
+      ? conversations.find(
+          (c) =>
+            c.id !== prevConvId &&
+            !c.archived_at &&
+            !pendingSendConvIdsRef.current.has(c.id) &&
+            !unpersistedConvsRef.current.has(c.id) &&
+            String(c.title || '').trim().toLowerCase() === 'new chat' &&
+            Number(c.message_count ?? 1) === 0,
+        )
+      : undefined;
+    if (existingEmpty) {
+      activeConvIdRef.current = existingEmpty.id;
+      setActiveConvId(existingEmpty.id);
+      setMessagesForConv(existingEmpty.id, (prev) => prev);
+      void refreshConversations(client);
+      return;
+    }
+
+    newChatInFlightRef.current = true;
+    try {
+      const pendingCreate = inFlightCreateRunRef.current[prevConvId];
+      if (pendingCreate) {
+        await Promise.race([pendingCreate.catch(() => {}), new Promise((r) => setTimeout(r, 250))]);
+      }
+
+      const conv = await client.req<{ id: string; reused?: boolean; workspace_root?: string | null }>(
+        '/api/conversations',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            title: 'New Chat',
+            bot_id: selectedBotId,
+            workspace_root: workspaceRoot,
+            provider_id: selectedProviderId,
+            model_id: selectedModelId,
+          }),
+        },
+      );
+      activeConvIdRef.current = conv.id;
+      setActiveConvId(conv.id);
+      setMessagesForConv(conv.id, []);
+      if (!conv.reused) {
+        setCurrentAttachments([], conv.id);
+        setDraftByConv((prev) => ({ ...prev, [conv.id]: '' }));
+      }
+      setConversations((prev) => {
+        const withoutDup = prev.filter((c) => c.id !== conv.id);
+        return [
+          {
+            id: conv.id,
+            title: 'New Chat',
+            bot_id: selectedBotId,
+            workspace_root: conv.workspace_root ?? workspaceRoot,
+            provider_id: selectedProviderId,
+            model_id: selectedModelId,
+            message_count: 0,
+          },
+          ...withoutDup,
+        ];
+      });
+      await refreshConversations(client);
+    } finally {
+      newChatInFlightRef.current = false;
+    }
+  };
+
+  const handleSelectConversation = async (c: any) => {
+    const selectSeq = ++convSelectionSeqRef.current;
+    const prevConvId = activeConvIdRef.current;
+    if (prevConvId && prevConvId !== c.id) {
+      moveActiveRunToBackground(prevConvId);
+    }
+    backgroundRunsRef.current.delete(c.id);
+    setConvBadgeMap((prev) => {
+      if (!(c.id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[c.id];
+      return copy;
+    });
+    setBgNotifications((prev) => prev.filter((n) => n.convId !== c.id));
+
+    speakReqIdRef.current += 1;
+    stopActiveAudio();
+    setSpeakingMessageId(null);
+    activeConvIdRef.current = c.id;
+    setActiveConvId(c.id);
+    setView('chat');
+    resetRunModeToggles();
+    setSpeakingError(null);
+    const nextWs = c.workspace_root || workspaceRoot || null;
+    setWorkspaceRoot(nextWs);
+    setActiveCodeFile(null);
+    setAiHighlightRange(null);
+    if (c.provider_id) setSelectedProviderId(c.provider_id);
+    if (c.model_id) setSelectedModelId(c.model_id);
+    if (c.bot_id) setSelectedBotId(c.bot_id);
+    if (c.provider_id && models.length > 0) {
+      const provPool = models.filter((m) => m.provider_id === c.provider_id);
+      if (provPool.length > 0) {
+        const fastMock = provPool.find((m) => m.id === 'mock-fast');
+        const thoroughMock = provPool.find((m) => m.id === 'mock-thorough');
+        const mA =
+          fastMock ||
+          (c.model_id ? provPool.find((m) => m.id === c.model_id) : undefined) ||
+          provPool[0];
+        const mB =
+          (thoroughMock && thoroughMock.id !== mA.id ? thoroughMock : undefined) ||
+          provPool.find((m) => m.id !== mA.id) ||
+          models.find((m) => m.id !== mA.id || m.provider_id !== mA.provider_id) ||
+          mA;
+        setCompareCandidateA({
+          provider_id: mA.provider_id,
+          model_id: mA.id,
+          reasoning_effort: 'low',
+        });
+        setCompareCandidateB({
+          provider_id: mB.provider_id,
+          model_id: mB.id,
+          reasoning_effort: 'high',
+        });
+      }
+    }
+
+    if (client) {
+      const pendingCreate = inFlightCreateRunRef.current[c.id];
+      if (pendingCreate) {
+        await Promise.race([pendingCreate.catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
+        if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+      }
+
+      const liveRunId = activeRunIdByConvRef.current[c.id];
+      const hasLiveBgStream = Boolean(liveRunId && sseUnsubsByConvRef.current.has(c.id));
+      if (hasLiveBgStream && liveRunId) {
+        const liveSnap = await client.getRun(liveRunId).catch(() => null);
+        if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+        const liveSt = String(liveSnap?.run?.status || '').toLowerCase();
+        if (liveSt === 'completed' || liveSt === 'failed' || liveSt === 'canceled') {
+          closeStreamForConv(c.id);
+          backgroundRunsRef.current.delete(c.id);
+          setActiveRunIdForConv(c.id, null);
+          setPendingApprovalForConv(c.id, null);
+          setPendingHandoverForConv(c.id, null);
+          setPendingChoiceForConv(c.id, null);
+          setRunStatusForConv(c.id, {
+            state: liveSt === 'failed' ? 'error' : 'idle',
+            text:
+              liveSt === 'completed'
+                ? 'Task completed'
+                : liveSt === 'failed'
+                  ? String(liveSnap?.run?.error_message || 'Task failed')
+                  : 'Task stopped',
+          });
+        } else {
+          if (liveSt === 'waiting' || liveSt === 'waiting_approval') {
+            const snapAppr = liveSnap?.pending_approval || liveSnap?.run?.pending_approval || null;
+            if (snapAppr) setPendingApprovalForConv(c.id, snapAppr);
+            setRunStatusForConv(c.id, { state: 'waiting', text: 'Waiting for approval...' });
+          } else if (liveSt === 'waiting_choice') {
+            const snapChoice =
+              (liveSnap as any)?.pending_choice || (liveSnap?.run as any)?.pending_choice || null;
+            if (snapChoice) setPendingChoiceForConv(c.id, snapChoice);
+            setRunStatusForConv(c.id, {
+              state: 'waiting_choice',
+              text: snapChoice?.title || 'Waiting for your choice',
+            });
+          } else if (liveSt === 'waiting_handover') {
+            const snapHo =
+              (liveSnap as any)?.pending_handover ||
+              (liveSnap?.run as any)?.pending_handover || {
+                run_id: liveRunId,
+                url: liveSnap?.run?.handover_url ? String(liveSnap.run.handover_url) : undefined,
+                reason: 'Browser handover waiting for login / CAPTCHA / 2FA completion',
+              };
+            setPendingHandoverForConv(c.id, snapHo);
+            setRunStatusForConv(c.id, {
+              state: 'waiting_handover',
+              text: snapHo.reason || 'Waiting for browser handover',
+            });
+            setBrowserDockOpen(true);
+          }
+          const qRes = await client.getRunQueue(c.id).catch(() => ({ queue: [] as QueuedRunInfo[] }));
+          if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+          if (Array.isArray(qRes?.queue)) {
+            setQueuedRunsForConv(c.id, qRes.queue);
+          }
+          const curFiles = changedFilesByConvRef.current[c.id] || {};
+          const curFileKeys = Object.keys(curFiles);
+          if (curFileKeys.length > 0) {
+            setActiveCodeFile(curFileKeys[curFileKeys.length - 1]);
+          }
+          if (nextWs) {
+            await refreshWorkspaceTree(client, nextWs);
+          }
+          return;
+        }
+      }
+
+      const [msgRes, runsRes, qRes] = await Promise.all([
+        client.req<{ messages: ChatMessage[] }>(`/api/conversations/${c.id}/messages`).catch(() => ({ messages: [] as ChatMessage[] })),
+        client.listConversationRuns(c.id).catch(() => ({ runs: [] as any[] })),
+        client.getRunQueue(c.id).catch(() => ({ queue: [] as QueuedRunInfo[] })),
+      ]);
+      if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+
+      if (Array.isArray(qRes?.queue)) {
+        setQueuedRunsForConv(c.id, qRes.queue);
+      }
+
+      const loadedMessages = msgRes.messages || [];
+      const allRuns = Array.isArray(runsRes.runs) ? runsRes.runs : [];
+      const sortedRuns = [...allRuns].sort((a, b) =>
+        String(b.started_at || '').localeCompare(String(a.started_at || '')),
+      );
+      if (sortedRuns[0]?.id) {
+        setLastRunIdForConv(c.id, sortedRuns[0].id);
+      }
+
+      const runningRun =
+        allRuns.find((r: any) =>
+          ['running', 'waiting', 'waiting_approval', 'waiting_handover', 'waiting_choice', 'retrying'].includes(
+            String(r.status || '').toLowerCase(),
+          ),
+        ) ||
+        allRuns.find((r: any) => String(r.status || '').toLowerCase() === 'queued');
+
+      const lastLoadedMsg = loadedMessages[loadedMessages.length - 1];
+      if (runningRun) {
+        const runSnap = await client.getRun(runningRun.id).catch(() => null);
+        if (convSelectionSeqRef.current !== selectSeq || activeConvIdRef.current !== c.id) return;
+
+        const runObj = runSnap?.run || runningRun;
+        const runSt = String(runObj?.status || runningRun.status || '').toLowerCase();
+        const snapApproval =
+          runSnap?.pending_approval ||
+          runObj?.pending_approval ||
+          runningRun?.pending_approval ||
+          null;
+        if (snapApproval && (runSt === 'waiting' || runSt === 'waiting_approval')) {
+          setPendingApprovalForConv(c.id, snapApproval);
+        }
+        const snapChoice =
+          (runSnap as any)?.pending_choice ||
+          (runObj as any)?.pending_choice ||
+          (runningRun as any)?.pending_choice ||
+          null;
+        if (snapChoice && runSt === 'waiting_choice') {
+          setPendingChoiceForConv(c.id, snapChoice);
+        }
+
+        const { reuseTrailingAssistant, replayCutoffSeq } = computeReplayCutoffSeq({
+          lastLoadedMsg,
+          runObj,
+          knownSeq: lastSeqByRunRef.current.get(runningRun.id) ?? 0,
+        });
+        const streamMsgId = reuseTrailingAssistant
+          ? lastLoadedMsg!.id
+          : `a_stream_${runningRun.id}`;
+        const activeBotObj = bots.find((b) => b.id === (runningRun.bot_id || selectedBotId)) || bots[0];
+        const hasStreamingAlready = loadedMessages.some((m) => m.id === streamMsgId);
+        const withPlaceholder: ChatMessage[] =
+          reuseTrailingAssistant || hasStreamingAlready
+            ? loadedMessages
+            : [
+                ...loadedMessages,
+                {
+                  id: streamMsgId,
+                  role: 'assistant',
+                  content: '',
+                  reasoning_summary: '',
+                  streaming: true,
+                  bot_id: activeBotObj?.id || selectedBotId,
+                  bot_name: activeBotObj?.name || 'Gemini',
+                  worker_reports: [],
+                  citations: [],
+                },
+              ];
+        setMessagesForConv(c.id, withPlaceholder);
+        setActiveRunIdForConv(c.id, runningRun.id);
+
+        if (runSt === 'waiting_handover') {
+          const snapHandover = (runSnap as any)?.pending_handover || (runObj as any)?.pending_handover;
+          const handover: PendingBrowserHandover = snapHandover || {
+            run_id: runningRun.id,
+            url: runObj?.handover_url ? String(runObj.handover_url) : undefined,
+            reason: 'Browser handover waiting for login / CAPTCHA / 2FA completion',
+          };
+          if (runObj?.browser_profile_id) {
+            setSelectedBrowserProfileId(String(runObj.browser_profile_id));
+          }
+          setPendingHandoverForConv(c.id, handover);
+          setRunStatusForConv(c.id, {
+            state: 'waiting_handover',
+            text: handover.reason || 'Waiting for browser handover',
+          });
+          setBrowserDockOpen(true);
+        } else if (runSt === 'waiting_choice') {
+          setRunStatusForConv(c.id, {
+            state: 'waiting_choice',
+            text: snapChoice?.title || 'Waiting for your choice...',
+          });
+        } else if (runSt === 'waiting' || runSt === 'waiting_approval') {
+          setRunStatusForConv(c.id, { state: 'waiting', text: 'Waiting for approval...' });
+        } else if (runSt === 'queued') {
+          setRunStatusForConv(c.id, { state: 'queued', text: 'Queued behind active run...' });
+        } else {
+          setRunStatusForConv(c.id, { state: 'running', text: 'Reattached to running task...' });
+        }
+
+        attachRunStream(
+          client,
+          runningRun.id,
+          c.id,
+          streamMsgId,
+          0,
+          nextWs,
+          replayCutoffSeq,
+        );
+      } else {
+        if (
+          pendingSendConvIdsRef.current.has(c.id) ||
+          Boolean(inFlightCreateRunRef.current[c.id]) ||
+          Boolean(activeRunIdByConvRef.current[c.id])
+        ) {
+          return;
+        }
+        setActiveRunIdForConv(c.id, null);
+        setPendingApprovalForConv(c.id, null);
+        setPendingHandoverForConv(c.id, null);
+        setPendingChoiceForConv(c.id, null);
+        setRunStatusForConv(c.id, { state: 'idle', text: '' });
+        setMessagesForConv(c.id, loadedMessages);
+      }
+      const filmTargetRunId = runningRun?.id || sortedRuns[0]?.id;
+      if (filmTargetRunId) {
+        void client
+          .getRunFilmstrip(filmTargetRunId)
+          .then((res) => {
+            if (Array.isArray(res?.frames) && res.frames.length > 0) {
+              setFilmstripForConv(c.id, res.frames);
+            }
+          })
+          .catch(() => {});
+      }
+      if (nextWs) {
+        await refreshWorkspaceTree(client, nextWs);
+      }
+    }
+  };
+  selectConversationRef.current = handleSelectConversation;
+
+  const handleArchiveConversation = async (conv: any, archive: boolean) => {
+    if (!client) return;
+    await client.archiveConversation(conv.id, archive);
+    const nextStamp = archive ? new Date().toISOString() : null;
+    const updated = conversations.map((c) => (c.id === conv.id ? { ...c, archived_at: nextStamp } : c));
+    setConversations(updated);
+    if (archive && conv.id === activeConvId) {
+      const nextActive = updated.find((c) => !c.archived_at);
+      if (nextActive) {
+        await handleSelectConversation(nextActive);
+      } else {
+        await handleNewChat();
+      }
+    }
+  };
+
+  const handleConfirmDeleteConversation = async () => {
+    if (!client || !confirmDeleteConv) return;
+    const targetId = confirmDeleteConv.id;
+    setConfirmDeleteConv(null);
+    closeStreamForConv(targetId);
+    backgroundRunsRef.current.delete(targetId);
+    unpersistedConvsRef.current.delete(targetId);
+    pendingSendConvIdsRef.current.delete(targetId);
+    setDraftByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+    setAttachmentsByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+    setMessagesByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      messagesByConvRef.current = next;
+      return next;
+    });
+    setActiveRunIdByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      activeRunIdByConvRef.current = next;
+      return next;
+    });
+    setQueuedRunsByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      queuedRunsByConvRef.current = next;
+      return next;
+    });
+    setPendingApprovalByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      pendingApprovalByConvRef.current = next;
+      return next;
+    });
+    setPendingHandoverByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      pendingHandoverByConvRef.current = next;
+      return next;
+    });
+    setPendingChoiceByConv((prev) => {
+      const next = { ...prev };
+      delete next[targetId];
+      pendingChoiceByConvRef.current = next;
+      return next;
+    });
+    await client.deleteConversation(targetId);
+    const remaining = conversations.filter((c) => c.id !== targetId);
+    setConversations(remaining);
+    if (targetId === activeConvId) {
+      const nextConv = remaining.find((c) => !c.archived_at) || remaining[0];
+      if (nextConv) {
+        await handleSelectConversation(nextConv);
+      } else {
+        await handleNewChat();
+      }
+    }
+  };
+
+  const handleChangeVoice = (nextModel: string, nextVoice: string) => {
+    setVoiceModel(nextModel);
+    setVoiceName(nextVoice);
+    voiceModelRef.current = nextModel;
+    voiceNameRef.current = nextVoice;
+    if (client) {
+      void client.req('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ scope: 'global', key: 'voice_model', value: nextModel }),
+      });
+      void client.req('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ scope: 'global', key: 'voice_name', value: nextVoice }),
+      });
+    }
+  };
+
+  const speakAssistantText = async (msgId: string, rawText: string) => {
+    if (!client) return;
+    setSpeakingError(null);
+    const reqId = ++speakReqIdRef.current;
+    const targetConvId = activeConvIdRef.current;
+    if (speakingMessageId === msgId) {
+      stopActiveAudio();
+      setSpeakingMessageId(null);
+      return;
+    }
+    const clean = rawText
+      .replace(/```[\s\S]*?```/g, ' code snippet omitted ')
+      .replace(/[#>*_`]/g, ' ')
+      .trim()
+      .slice(0, 2200);
+    if (!clean) return;
+    setSpeakingMessageId(msgId);
+    try {
+      const res = await client.synthesizeVoice({
+        text: clean,
+        model: voiceModelRef.current,
+        voice: voiceNameRef.current,
+      });
+      if (speakReqIdRef.current !== reqId || activeConvIdRef.current !== targetConvId) {
+        return;
+      }
+      if (!res?.tts?.data_url) {
+        throw new Error('OpenRouter voice synthesis returned no audio.');
+      }
+      await playVoiceDataUrl(res.tts.data_url, () => {
+        setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
+      });
+    } catch (err: any) {
+      if (speakReqIdRef.current !== reqId || activeConvIdRef.current !== targetConvId) {
+        return;
+      }
+      setSpeakingMessageId((curr) => (curr === msgId ? null : curr));
+      const errMsg = err?.message || 'OpenRouter TTS failed';
+      setSpeakingError({ msgId, error: errMsg });
+      setRunStatusState('error');
+      setRunStatusText(`Voice error: ${errMsg}`);
+    }
+  };
+
+  const handleToggleRecordingVoice = async () => {
+    if (isRecordingVoice) {
+      setIsRecordingVoice(false);
+      const capture = activeCaptureRef.current;
+      activeCaptureRef.current = null;
+      if (!capture) return;
+      const targetConvId = activeConvIdRef.current;
+      setVoiceBusy(true);
+      setRunStatusText('Transcribing voice via OpenRouter...');
+      try {
+        const clip = await capture.stop();
+        if (!client || !clip.wavBase64) {
+          throw new Error('No recorded audio available for OpenRouter transcription');
+        }
+        const res = await client.transcribeVoice({
+          audio_base64: clip.wavBase64,
+          format: 'wav',
+          hint_lang: 'en',
+        });
+        const transcript = (res.transcript?.text || '').trim();
+        if (transcript) {
+          setDraftByConv((prev) => ({
+            ...prev,
+            [targetConvId]: prev[targetConvId]
+              ? `${prev[targetConvId].trimEnd()} ${transcript}`
+              : transcript,
+          }));
+        }
+        setRunStatusText(transcript ? 'Voice transcribed' : 'No speech detected');
+      } catch (err: any) {
+        setRunStatusState('error');
+        setRunStatusText(`Voice error: ${err?.message || 'Transcription failed'}`);
+      } finally {
+        setVoiceBusy(false);
+      }
+      return;
+    }
+
+    try {
+      const capture = await startVoiceCapture();
+      activeCaptureRef.current = capture;
+      setIsRecordingVoice(true);
+      setRunStatusText('Recording... Click Mic again to transcribe via OpenRouter');
+    } catch (err: any) {
+      setRunStatusText(`Mic unavailable: ${err?.message || 'Permission denied'}`);
+    }
+  };
+
+  const handleToggleBotComputer = async () => {
+    setView('chat');
+    setComputerMode((prev) => {
+      const next = !prev;
+      setRunStatusText(
+        next
+          ? 'Computer Use Mode active — bot will control your real Windows desktop (Blue glow & OS cursor)'
+          : 'Computer Use Mode cleared',
+      );
+      return next;
+    });
+    if (client) {
+      void client.getComputerState().then((r) => setBotComputerState(r.state)).catch(() => {});
+    }
+    composerInputRef.current?.focus();
+  };
+
+  const handleCloseBotComputer = async () => {
+    if (!client) return;
+    setBotDesktopBusy(true);
+    try {
+      const res = await client.closeComputer();
+      setBotComputerState(res.state);
+      setComputerMode(false);
+    } finally {
+      setBotDesktopBusy(false);
+    }
+  };
+
+  const handleContextTrim = async () => {
+    if (!client || trimBusy) return;
+    setTrimBusy(true);
+    try {
+      const res = await client.req<{
+        compaction?: {
+          summary?: string;
+          summary_markdown?: string;
+          kept_count?: number;
+          tokens_before?: number;
+          tokens_after?: number;
+          checkpoint?: {
+            goal?: string;
+            hard_constraints?: string[];
+            decisions?: string[];
+            open_questions?: string[];
+            changed_files?: string[];
+            last_test?: string | null;
+            next_step?: string;
+          };
+        };
+      }>('/api/context/compact', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversation_id: activeConvId,
+          turns: messages.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            tool_call_id: null,
+            has_pending_tool_call: false,
+          })),
+          changed_files: Object.keys(changedFiles),
+          last_test: failedTerminalOutput
+            ? `exit ${failedTerminalOutput.exitCode}: ${failedTerminalOutput.command}`
+            : null,
+        }),
+      });
+      const cp = res.compaction?.checkpoint;
+      const checkpointLines = cp
+        ? [
+            cp.goal ? `- **Goal:** ${cp.goal}` : '',
+            cp.decisions?.length ? `- **Decisions:** ${cp.decisions.join('; ')}` : '',
+            cp.changed_files?.length ? `- **Changed files:** ${cp.changed_files.join(', ')}` : '',
+            cp.last_test ? `- **Last test:** ${cp.last_test}` : '',
+            cp.next_step ? `- **Next step:** ${cp.next_step}` : '',
+          ].filter(Boolean)
+        : [];
+      const summaryText =
+        res.compaction?.summary_markdown ||
+        res.compaction?.summary ||
+        (checkpointLines.length > 0 ? checkpointLines.join('\n') : `Compacted ${messages.length} turns cleanly.`);
+      if (messages.length > 3) {
+        const tail = messages.slice(-2);
+        setMessages([
+          {
+            id: `compact_${Date.now()}`,
+            role: 'assistant',
+            content: `**Compacted Context Summary**\n\n${summaryText}`,
+            bot_id: selectedBotId,
+            bot_name: activeBot?.name || 'Gemini',
+          },
+          ...tail,
+        ]);
+      }
+      setRunStatusState('idle');
+      const tb = res.compaction?.tokens_before;
+      const ta = res.compaction?.tokens_after;
+      setRunStatusText(
+        tb !== undefined && ta !== undefined
+          ? `Context compacted cleanly (${tb} -> ${ta} tok)`
+          : 'Context compacted cleanly',
+      );
+    } catch (err: any) {
+      setRunStatusState('error');
+      setRunStatusText(`Context trim error: ${err?.message || 'Failed'}`);
+    } finally {
+      setTrimBusy(false);
+    }
+  };
+
+  const handleExportMessageHtml = async (m: ChatMessage) => {
+    if (!client) return;
+    setExportStatusMsg('');
+    const convObj = conversations.find((c) => c.id === activeConvId);
+    const title = convObj?.title && convObj.title !== 'New Chat' ? convObj.title : 'GeForge Research Report';
+    const htmlContent = buildSafeResearchExportHtml(title, m.content, m.citations || [], botNamesList);
+    const filename = `geforge-report-${Date.now()}.html`;
+    const triggerBrowserDownload = (rawHtml: string, outName: string) => {
+      const blob = new Blob([rawHtml], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = outName;
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+    try {
+      const res = await client.exportHtmlReport({
+        conversation_id: activeConvId,
+        workspace_root: workspaceRoot || undefined,
+        save_to_workspace: false,
+        title,
+        html_content: htmlContent,
+        filename,
+      });
+      if (!res.saved_path && !res.path) {
+        triggerBrowserDownload(res.html || htmlContent, filename);
+      }
+      setExportStatusMsg(`Exported HTML report: ${res.saved_path || res.path || filename}`);
+    } catch {
+      triggerBrowserDownload(htmlContent, filename);
+      setExportStatusMsg(`Downloaded HTML report: ${filename}`);
+    }
+  };
+
+  const handleOpenWindowSnap = async () => {
+    if (!client) return;
+    const nextOpen = !windowSnapOpen;
+    setWindowSnapOpen(nextOpen);
+    if (!nextOpen) return;
+    setWindowSnapLoading(true);
+    try {
+      const res = await client.listComputerWindows();
+      setDesktopWindows(res.windows || []);
+    } catch {
+      setDesktopWindows([]);
+    } finally {
+      setWindowSnapLoading(false);
+    }
+  };
+
+  const handleCaptureWindowSnap = async (winInfo?: DesktopWindowInfo) => {
+    if (!client) return;
+    setWindowSnapOpen(false);
+    setRunStatusText(`Capturing ${winInfo ? winInfo.title : 'active screen'}...`);
+    try {
+      const res = await client.captureComputerWindow(
+        winInfo ? { hwnd: winInfo.hwnd } : {},
+      );
+      const cleanTitle = (res.title || winInfo?.title || 'window-snap')
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .slice(0, 36);
+      setCurrentAttachments(
+        (prev) => [
+          ...prev,
+          {
+            name: `${cleanTitle || 'window'}.png`,
+            size: Math.max(1024, Math.round((res.data_url?.length || 1024) * 0.75)),
+            kind: 'image',
+            mime_type: 'image/png',
+            content: res.data_url,
+          },
+        ],
+        activeConvIdRef.current,
+      );
+      setRunStatusText(`Attached window snap: ${res.title || winInfo?.title || 'Screen'}`);
+      composerInputRef.current?.focus();
+    } catch (err: any) {
+      setRunStatusState('error');
+      setRunStatusText(`Window capture error: ${err?.message || 'Failed'}`);
+    }
+  };
+
+  const handleTogglePet = async () => {
+    const next = await setPetWindowVisible(!petVisible);
+    setPetVisible(next);
+  };
+
+  const handleChangeReasoningEffort = (nextEffort: ReasoningEffort) => {
+    setReasoningEffort(nextEffort);
+    localStorage.setItem('gemini_bots_reasoning_effort', nextEffort);
+  };
+
+  const handleSelectBot = (botId: string) => {
+    setSelectedBotId(botId);
+    const bot = bots.find((b) => b.id === botId);
+    if (bot?.reasoning_effort) {
+      handleChangeReasoningEffort(bot.reasoning_effort as ReasoningEffort);
+    }
+  };
+
+  const runCompareArena = async (
+    promptStr: string,
+    overrideA = compareCandidateA,
+    overrideB = compareCandidateB,
+  ) => {
+    if (!client || !promptStr.trim()) return;
+    setComparePrompt(promptStr.trim());
+    setCompareLoading(true);
+    setCompareError('');
+    setCompareAppliedNotice('');
+    try {
+      const res = await client.compareRuns({
+        conversation_id: activeConvIdRef.current || undefined,
+        workspace_root: workspaceRoot || undefined,
+        prompt: promptStr.trim(),
+        candidate_a: overrideA,
+        candidate_b: overrideB,
+      });
+      setCompareArena(res);
+    } catch (err: any) {
+      setCompareError(err?.message || 'Failed to compare models');
+    } finally {
+      setCompareLoading(false);
+    }
+  };
+
+  const handleApplyCompareWinner = async (arenaId: string, winner: 'a' | 'b') => {
+    if (!client || !arenaId) return;
+    setCompareApplyingWinner(winner);
+    setCompareError('');
+    setCompareAppliedNotice('');
+    try {
+      const res = await client.applyCompareWinner(arenaId, {
+        winner,
+        conversation_id: activeConvIdRef.current || undefined,
+        workspace_root: workspaceRoot || undefined,
+      });
+      setCompareArena((prev) => (prev ? { ...prev, winner } : prev));
+      const touched = res.applied_files || res.changed_files || [];
+      const winnerDiffs = Array.isArray((res as any)?.diffs) ? ((res as any).diffs as any[]) : [];
+      if (touched.length > 0 || winnerDiffs.length > 0) {
+        const targetCid = activeConvIdRef.current;
+        if (res.run_id) {
+          setLastEditRunIdForConv(targetCid, res.run_id);
+        }
+        if (winnerDiffs.length > 0) {
+          setChangedFilesForConv(targetCid, (prev) => {
+            const next = { ...prev };
+            for (const d of winnerDiffs) {
+              const dp = String(d?.path || '').trim();
+              if (!dp) continue;
+              next[dp] = {
+                unifiedDiff: d?.diff || d?.unified_diff || next[dp]?.unifiedDiff,
+                content: d?.new_content !== undefined ? String(d.new_content) : next[dp]?.content,
+              };
+            }
+            return next;
+          });
+        }
+        const firstPath = touched[0] || String(winnerDiffs[0]?.path || '');
+        if (firstPath) {
+          setActiveCodeFile(firstPath);
+          setRequestedCodeTab('code');
+          setCodeTabNonce((n) => n + 1);
+          setCodePanelOpen(true);
+          setView('chat');
+        }
+      }
+      setCodeRefreshNonce((n) => n + 1);
+      if (workspaceRoot) {
+        void refreshWorkspaceTree(client, workspaceRoot);
+      }
+      setCompareAppliedNotice(
+        `Applied Candidate ${winner.toUpperCase()} as winner${touched.length > 0 ? ` (${touched.join(', ')})` : ''}.`,
+      );
+    } catch (err: any) {
+      setCompareError(err?.message || 'Failed to apply compare winner');
+    } finally {
+      setCompareApplyingWinner(null);
+    }
+  };
+
+  const handleSaveWorkflowAsSkill = async (payload: SaveSkillPayload) => {
+    if (!client) return;
+    await client.saveWorkflowAsSkill(payload);
+    const q = workspaceRoot ? `?workspace_root=${encodeURIComponent(workspaceRoot)}` : '';
+    try {
+      const skRes = await client.req<{ skills: any[] }>(`/api/skills${q}`);
+      setInstalledSkills((skRes.skills || []).filter((s) => s.active_winner));
+    } catch {}
+    setRunStatusText(`Saved reusable skill "${payload.name}"`);
+  };
+
+  const handleMergeWorktree = async (wt: WorktreeInfo) => {
+    if (!client || !workspaceRoot) return;
+    setWorktreeBusy(`merge:${wt.id}`);
+    setWorktreeNotice('');
+    try {
+      const res = await client.mergeWorktree({
+        workspace_root: workspaceRoot,
+        worktree_id: wt.id,
+      });
+      await refreshWorktrees(client, workspaceRoot);
+      await refreshWorkspaceTree(client, workspaceRoot);
+      setCodeRefreshNonce((n) => n + 1);
+      const hasConflicts =
+        (Array.isArray(res.conflicts) && res.conflicts.length > 0) ||
+        (Array.isArray(res.conflict_files) && res.conflict_files.length > 0) ||
+        res.merged === false;
+      if (hasConflicts) {
+        setWorktreeNotice(`Merge conflict detected while merging ${wt.branch} — resolve in Visual Diff.`);
+        setRequestedCodeTab('diff');
+        setCodeTabNonce((n) => n + 1);
+        setCodePanelOpen(true);
+      } else {
+        setWorktreeNotice(`Merged worktree branch ${wt.branch} into main workspace.`);
+      }
+    } catch (err: any) {
+      setWorktreeNotice(`Worktree merge issue: ${err?.message || 'Conflict or error'}`);
+      setRequestedCodeTab('diff');
+      setCodeTabNonce((n) => n + 1);
+      setCodePanelOpen(true);
+    } finally {
+      setWorktreeBusy(null);
+    }
+  };
+
+  const handleDiscardWorktree = async (wt: WorktreeInfo) => {
+    if (!client || !workspaceRoot) return;
+    setWorktreeBusy(`discard:${wt.id}`);
+    setWorktreeNotice('');
+    try {
+      await client.deleteWorktree(wt.id, workspaceRoot);
+      await refreshWorktrees(client, workspaceRoot);
+      setWorktreeNotice(`Discarded isolated worktree ${wt.branch}.`);
+    } catch (err: any) {
+      setWorktreeNotice(`Discard worktree failed: ${err?.message || 'Error'}`);
+    } finally {
+      setWorktreeBusy(null);
+    }
+  };
+
+  const handleIncludeExternalEdits = async () => {
+    if (!client || !workspaceRoot || externalEdits.length === 0) return;
+    const targetConvId = activeConvIdRef.current;
+    const paths = externalEdits.map((e) => e.path);
+    const blocks: string[] = [];
+    const includedFiles: { path: string; text: string }[] = [];
+    for (const item of externalEdits.slice(0, 4)) {
+      let snippet = item.preview || '';
+      try {
+        const rd = await client.req<{ content?: string }>('/api/workspaces/file/read', {
+          method: 'POST',
+          body: JSON.stringify({ workspace_root: workspaceRoot, path: item.path }),
+        });
+        if (typeof rd?.content === 'string') {
+          snippet = rd.content;
+        }
+      } catch {}
+      includedFiles.push({ path: item.path, text: snippet || item.path });
+      blocks.push(
+        `@file ${item.path}${snippet ? `\n\`\`\`\n${snippet.slice(0, 2000)}\n\`\`\`` : ''}`,
+      );
+    }
+    const attDrafts = includedFiles.map(({ path, text }) => ({
+      name: path,
+      size: Math.max(1, text.length),
+      kind: 'file' as const,
+      mime_type: 'text/plain',
+      content: text.slice(0, 4000),
+    }));
+    setCurrentAttachments((prev) => [...prev, ...attDrafts], targetConvId);
+    const insertion = `Updated external file(s):\n${blocks.join('\n')}`;
+    setDraftByConv((prev) => {
+      const existing = (prev[targetConvId] ?? '').trim();
+      return { ...prev, [targetConvId]: existing ? `${existing}\n\n${insertion}` : insertion };
+    });
+    setView('chat');
+    window.setTimeout(() => composerInputRef.current?.focus(), 20);
+    setExternalEdits([]);
+    await client.ackExternalEdits(workspaceRoot, paths).catch(() => {});
+  };
+
+  const handleDismissExternalEdits = async () => {
+    if (!client || !workspaceRoot) {
+      setExternalEdits([]);
+      return;
+    }
+    const paths = externalEdits.map((e) => e.path);
+    setExternalEdits([]);
+    await client.ackExternalEdits(workspaceRoot, paths).catch(() => {});
+  };
+
+  const handleChangeExecutionMode = (nextMode: ExecutionMode) => {
+    setExecutionMode(nextMode);
+    if (nextMode === 'plan_only') {
+      setGoalMode(false);
+    }
+    if (client && activeRunId) {
+      void client
+        .updateRunPolicy(activeRunId, { execution_mode: nextMode })
+        .then(() => {
+          setRunStatusText(`Live mode updated: ${nextMode === 'plan_only' ? 'Plan Only' : 'Execute'}`);
+        })
+        .catch(() => {});
+    }
+  };
+
+  const handleChangePermissionProfile = (nextPerm: PermissionProfile) => {
+    const convId = activeConvIdRef.current;
+    setPermissionProfile(nextPerm);
+    if (client && activeRunId) {
+      if (nextPerm === 'auto_approve' || nextPerm === 'full_access') {
+        if (pendingApprovalByConvRef.current[convId]) {
+          setPendingApprovalForConv(convId, null);
+          setRunStatusForConv(convId, {
+            state: 'running',
+            text: 'Access upgraded live — resuming agent...',
+          });
+        }
+      }
+      void client
+        .updateRunPolicy(activeRunId, { permission_profile: nextPerm })
+        .then(() => {
+          setRunStatusForConv(convId, (cur) => ({
+            ...cur,
+            text: `Access updated live: ${
+              nextPerm === 'full_access'
+                ? 'Full Access'
+                : nextPerm === 'auto_approve'
+                  ? 'Auto Approve'
+                  : 'Ask Every Time'
+            }`,
+          }));
+        })
+        .catch(() => {});
+    }
+  };
+
+  const tileStudioWindowLeftHalf = async () => {
+    if (!isTauriEnvironment()) return;
+    try {
+      const [{ getCurrentWindow, currentMonitor }, { PhysicalPosition, PhysicalSize }] =
+        await Promise.all([
+          import('@tauri-apps/api/window'),
+          import('@tauri-apps/api/dpi'),
+        ]);
+      const win = getCurrentWindow();
+      try {
+        await win.unmaximize();
+      } catch {}
+      const mon = await currentMonitor();
+      if (!mon) return;
+      const workPos = mon.workArea?.position ?? mon.position;
+      const workSize = mon.workArea?.size ?? mon.size;
+      const halfW = Math.min(workSize.width, Math.max(480, Math.floor(workSize.width / 2)));
+      await win.setSize(new PhysicalSize(halfW, workSize.height));
+      await win.setPosition(new PhysicalPosition(workPos.x, workPos.y));
+    } catch {
+      // Safe fallback when window tiling is unavailable in headless/browser runs
+    }
+  };
+
+  useEffect(() => {
+    if (!client || !workspaceRoot || !showBrowserDock || previewDefaultUrl) return;
+    let cancelled = false;
+    client
+      .getPreviewStatus(workspaceRoot)
+      .then((res) => {
+        if (!cancelled && res?.active && res?.url) {
+          setPreviewDefaultUrl(res.url);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [client, workspaceRoot, showBrowserDock, previewDefaultUrl]);
+
+  const browserDockClient = useMemo<RuntimeApiClient | null>(() => {
+    if (!client) return null;
+    return new Proxy(client, {
+      get(target, prop, receiver) {
+        if (prop === 'openBrowserSession') {
+          return async (body: Parameters<RuntimeApiClient['openBrowserSession']>[0]) => {
+            if (body?.side_by_side) {
+              await tileStudioWindowLeftHalf();
+            }
+            return target.openBrowserSession(body);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+  }, [client]);
+
+  useEffect(() => {
+    if (!isResizingSplit) return;
+    let latestWidth = codePanelWidth;
+    let latestHeight = codePanelHeight;
+    const isStacked = () =>
+      typeof window !== 'undefined' && window.matchMedia('(max-width: 1080px)').matches;
+    const onMove = (e: PointerEvent) => {
+      const container = workspaceSplitRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (isStacked()) {
+        const isNarrow =
+          typeof window !== 'undefined' && window.matchMedia('(max-width: 680px)').matches;
+        const minPad = isNarrow ? 160 : 180;
+        const maxChatPad = isNarrow ? 160 : 220;
+        const rawH = rect.bottom - e.clientY;
+        const clampedH = clampSplitDimension(rawH, rect.height, minPad, maxChatPad);
+        latestHeight = clampedH;
+        setCodePanelHeight(clampedH);
+      } else {
+        const rawW = rect.right - e.clientX;
+        const clampedW = clampSplitDimension(rawW, rect.width, 320, 340);
+        latestWidth = clampedW;
+        setCodePanelWidth(clampedW);
+      }
+    };
+    const onStop = () => {
+      setIsResizingSplit(false);
+      try {
+        localStorage.setItem('gemini_bots_code_panel_width', String(latestWidth));
+        localStorage.setItem('gemini_bots_code_panel_height', String(latestHeight));
+      } catch {}
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onStop);
+    window.addEventListener('pointercancel', onStop);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onStop);
+      window.removeEventListener('pointercancel', onStop);
+    };
+  }, [isResizingSplit]);
+
+  const paletteState = useMemo(() => {
+    const slashRes = buildSlashPaletteItems({
+      draft: currentDraft,
+      workspacePrompts,
+    });
+    if (slashRes) return slashRes;
+    return buildMentionPaletteItems({
+      draft: currentDraft,
+      bots,
+      installedSkills,
+      workspaceTree,
+    });
+  }, [currentDraft, installedSkills, bots, workspaceTree, workspacePrompts]);
+
+  const botNamesList = useMemo(() => bots.map((b) => b.name), [bots]);
+
+  useEffect(() => {
+    setPaletteIndex(0);
+  }, [paletteState.token]);
+
+  const applyPaletteSelection = (item: { kind: PaletteItemKind; key: string; label: string }) => {
+    const suffixStrip = (draft: string, token: string) =>
+      token ? draft.slice(0, draft.length - token.length) : draft;
+
+    if (item.kind === 'slash') {
+      const cleaned = suffixStrip(currentDraft, paletteState.token).trimStart();
+      if (item.label === '/plan') {
+        handleChangeExecutionMode('plan_only');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Plan Mode active — describe what to plan');
+      } else if (item.label === '/goal') {
+        setGoalMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Goal Mode active — autonomous checklist & verification');
+      } else if (item.label === '/boost') {
+        setBoostMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Boost Mode active — deep reasoning & verification');
+      } else if (item.label === '/teamwork') {
+        setTeamworkMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Teamwork Mode active — Studio bots collaborate & report');
+      } else if (item.label === '/swarm') {
+        setSwarmMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Swarm Mode active — parallel worker lanes');
+      } else if (item.label === '/verify') {
+        setAutoVerify(true);
+        setCurrentDraft(cleaned);
+        setRunStatusText('Auto-Verify active — Playwright/test self-verification enabled');
+      } else if (item.label === '/council') {
+        setCouncilMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Council Mode active — peer bot debate & final verdict');
+      } else if (item.label === '/nightshift') {
+        setNightshiftMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Nightshift Mode active — unattended verification sweep');
+      } else if (item.label === '/browser') {
+        setBrowserMode(true);
+        setBrowserDockOpen(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Browser Mode active — describe URL or web automation task');
+      } else if (item.label === '/learn') {
+        setCurrentDraft('/learn ');
+        setRunStatusText('Enter a persistent rule after /learn to save to Memory Brain');
+      } else if (item.label === '/execute') {
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+      } else if (item.label === '/full') {
+        handleChangePermissionProfile('full_access');
+        setCurrentDraft(cleaned);
+      } else if (item.label === '/auto') {
+        handleChangePermissionProfile('auto_approve');
+        setCurrentDraft(cleaned);
+      } else if (item.label === '/ask') {
+        handleChangePermissionProfile('ask_every_time');
+        setCurrentDraft(cleaned);
+      } else if (item.label === '/computer') {
+        setComputerMode(true);
+        handleChangeExecutionMode('execute');
+        setCurrentDraft(cleaned);
+        setRunStatusText('Computer Use Mode active — enter desktop task (Blue glow & real OS cursor)');
+      } else {
+        const base = suffixStrip(currentDraft, paletteState.token);
+        setCurrentDraft(`${base}${item.label} `);
+        const matchedPrompt = workspacePrompts.find((p) => `/${p.slug}` === item.label);
+        if (matchedPrompt?.argument_hint) {
+          setRunStatusText(`${item.label} ${matchedPrompt.argument_hint}`);
+        }
+      }
+    } else if (item.kind === 'context' && item.label === '@file') {
+      const base = suffixStrip(currentDraft, paletteState.token);
+      setCurrentDraft(`${base}@file `);
+    } else {
+      const base = suffixStrip(currentDraft, paletteState.token);
+      setCurrentDraft(`${base}${item.label} `);
+    }
+    composerInputRef.current?.focus();
+  };
+
+  const globalCommandItems = useMemo(() => {
+    const items: {
+      id: string;
+      group: string;
+      label: string;
+      desc: string;
+      keywords: string;
+      action: () => void;
+    }[] = [];
+
+    for (const s of SLASH_COMMANDS) {
+      items.push({
+        id: `slash:${s.cmd}`,
+        group: 'Modes & Commands',
+        label: `${s.cmd} — ${s.title}`,
+        desc: s.desc,
+        keywords: `${s.cmd} ${s.title} ${s.desc}`,
+        action: () => {
+          setView('chat');
+          applyPaletteSelection({ kind: 'slash', key: s.cmd, label: s.cmd });
+        },
+      });
+    }
+
+    for (const p of workspacePrompts) {
+      items.push({
+        id: `prompt:${p.slug}`,
+        group: 'Workspace Prompts',
+        label: `/${p.slug} — ${p.name}`,
+        desc: p.argument_hint ? `${p.description} (${p.argument_hint})` : p.description,
+        keywords: `/${p.slug} ${p.name} ${p.description} ${p.argument_hint || ''} prompt`,
+        action: () => {
+          setView('chat');
+          setCurrentDraft(
+            currentDraft.trim() ? `${currentDraft.trimEnd()} /${p.slug} ` : `/${p.slug} `,
+          );
+          if (p.argument_hint) {
+            setRunStatusText(`/${p.slug} ${p.argument_hint}`);
+          }
+          composerInputRef.current?.focus();
+        },
+      });
+    }
+
+    items.push(
+      {
+        id: 'action:privacy-blur',
+        group: 'Workspace Actions',
+        label: privacyBlur ? 'Disable Privacy Blur (Streamer Safe Mode)' : 'Enable Privacy Blur (Streamer Safe Mode)',
+        desc: 'Blur emails, workspace paths, quota numbers, and secrets across the UI',
+        keywords: 'privacy blur streamer shield hide redact email path secret',
+        action: () => setPrivacyBlur((prev) => !prev),
+      },
+      {
+        id: 'action:live-preview',
+        group: 'Workspace Actions',
+        label: 'Open Live App Preview Canvas',
+        desc: 'Open WorkspaceCodePanel on the Live Preview tab',
+        keywords: 'preview live app dev server iframe',
+        action: () => {
+          setView('chat');
+          setCodePanelOpen(true);
+          setRequestedCodeTab('preview');
+          setCodeTabNonce((n) => n + 1);
+          if (client && workspaceRoot) {
+            void refreshWorkspaceTree(client, workspaceRoot);
+          }
+        },
+      },
+      {
+        id: 'action:context-trim',
+        group: 'Workspace Actions',
+        label: 'Trim & Compact Context',
+        desc: 'Compress older turns into a dense context summary now',
+        keywords: 'trim compact context tokens summarize',
+        action: () => {
+          void handleContextTrim();
+        },
+      },
+      {
+        id: 'action:check-updates',
+        group: 'Workspace Actions',
+        label: 'Check for App Updates',
+        desc: `Current version v${APP_VERSION}`,
+        keywords: 'update upgrade version release',
+        action: () => {
+          if (client) void runUpdateCheck(client);
+          setView('settings');
+        },
+      },
+      {
+        id: 'action:snap-window',
+        group: 'Workspace Actions',
+        label: 'Snap Desktop Window to Prompt',
+        desc: 'Capture an open Windows desktop window into your next prompt',
+        keywords: 'snap screenshot window vision capture',
+        action: () => {
+          setView('chat');
+          void handleOpenWindowSnap();
+        },
+      },
+      {
+        id: 'action:pick-workspace',
+        group: 'Workspace Actions',
+        label: 'Select Project Workspace Folder',
+        desc: workspaceRoot || 'No folder selected',
+        keywords: 'project folder open workspace',
+        action: () => handlePickWorkspace(),
+      },
+      {
+        id: 'action:new-chat',
+        group: 'Workspace Actions',
+        label: 'Start New Chat',
+        desc: 'Create a fresh conversation thread',
+        keywords: 'new chat conversation reset',
+        action: () => {
+          void handleNewChat();
+        },
+      },
+      {
+        id: 'action:toggle-pet',
+        group: 'Workspace Actions',
+        label: petVisible ? 'Hide Desktop Pet' : 'Show Desktop Pet',
+        desc: 'Toggle animated floating Desktop Pet companion',
+        keywords: 'pet companion clipboard floating',
+        action: () => {
+          void handleTogglePet();
+        },
+      },
+    );
+
+    const viewEntries: { id: ActiveView; label: string; desc: string }[] = [
+      { id: 'chat', label: 'Go to Chat Workspace', desc: 'Main agent conversation & canvas' },
+      { id: 'compare', label: 'Go to A/B Compare Arena', desc: 'Compare two models side-by-side and apply winner' },
+      { id: 'analytics', label: 'Go to Analytics', desc: 'Token usage, tok/s throughput, latency & model metrics' },
+      { id: 'bots', label: 'Go to Bot Studio & Squads', desc: 'Customize bots and deploy 1-click Squad presets' },
+      { id: 'models', label: 'Go to Models', desc: 'Configure Gemini 4 and cloud models' },
+      { id: 'extensions', label: 'Go to Skills & MCP', desc: 'Manage workspace/global skills and connectors' },
+      { id: 'schedules', label: 'Go to Schedules', desc: 'Scheduled autonomous jobs' },
+      { id: 'settings', label: 'Go to Settings & Memory Brain', desc: 'Memory Brain, updates, voice & cloud account' },
+    ];
+    for (const v of viewEntries) {
+      items.push({
+        id: `view:${v.id}`,
+        group: 'Navigation',
+        label: v.label,
+        desc: v.desc,
+        keywords: `view navigate ${v.id} ${v.label} ${v.desc}`,
+        action: () => setView(v.id),
+      });
+    }
+
+    for (const b of bots) {
+      items.push({
+        id: `bot:${b.id}`,
+        group: 'Studio Bots',
+        label: `Switch Bot: @${b.name}`,
+        desc: b.role,
+        keywords: `bot switch ${b.name} ${b.role}`,
+        action: () => {
+          handleSelectBot(b.id);
+          setView('chat');
+        },
+      });
+    }
+
+    const modelList = gemini4Models.length > 0 ? gemini4Models : models.slice(0, 12);
+    for (const m of modelList) {
+      const mLabel = formatModelDisplayName(m.id, m);
+      items.push({
+        id: `model:${m.provider_id}:${m.id}`,
+        group: 'Models',
+        label: `Switch Model: ${mLabel}`,
+        desc: m.provider_id,
+        keywords: `model ${mLabel} ${m.id} ${m.provider_id}`,
+        action: () => {
+          setSelectedProviderId(m.provider_id);
+          setSelectedModelId(m.id);
+          if (client) {
+            syncConvMeta(client, activeConvId, {
+              provider_id: m.provider_id,
+              model_id: m.id,
+            });
+          }
+        },
+      });
+    }
+
+    return items;
+  }, [
+    bots,
+    models,
+    gemini4Models,
+    privacyBlur,
+    petVisible,
+    workspaceRoot,
+    client,
+    activeConvId,
+    currentDraft,
+    paletteState.token,
+    messages,
+    changedFiles,
+    failedTerminalOutput,
+    trimBusy,
+    windowSnapOpen,
+    workspacePrompts,
+  ]);
+
+  const filteredCommandItems = useMemo(() => {
+    const q = commandPaletteQuery.trim().toLowerCase();
+    if (!q) return globalCommandItems;
+    return globalCommandItems.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.desc.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    );
+  }, [globalCommandItems, commandPaletteQuery]);
+
+  const filteredConversations = useMemo(() => {
+    if (chatFilter === 'archived') {
+      return conversations.filter((c) => Boolean(c.archived_at));
+    }
+    return conversations.filter((c) => !c.archived_at);
+  }, [conversations, chatFilter]);
+
+  const isHomeEmpty = view === 'chat' && messages.length === 0 && !pendingApproval && !pendingChoice;
+  const changedCount = Object.keys(changedFiles).length;
+  const isSignedIn = Boolean(googleAuthStatus?.signed_in);
+
+  return (
+    <div className="studio-root" data-privacy-blur={privacyBlur ? 'true' : 'false'}>
+      <WindowTitleBar
+        petVisible={petVisible}
+        onTogglePet={() => void handleTogglePet()}
+        subtitle={
+          view === 'chat'
+            ? workspaceRoot
+              ? workspaceRoot.split(/[/\\]/).pop()
+              : undefined
+            : view === 'bots'
+              ? 'Bot Studio'
+              : view === 'models'
+                ? 'Models'
+                : view === 'extensions'
+                  ? 'Skills, Connectors & Free APIs'
+                  : view === 'schedules'
+                    ? 'Schedules'
+                    : view === 'analytics'
+                      ? 'Analytics'
+                      : view === 'compare'
+                        ? 'A/B Compare Arena'
+                        : 'Settings'
+        }
+      />
+      <div className="studio-shell">
+      <aside className={`sidebar ${sidebarOpen ? '' : 'collapsed'}`} aria-label="Main Navigation">
+        <div className="brand-row">
+          {sidebarOpen && (
+            <div className="brand-id">
+              <img src="/brand/geforge-logo.png" alt="GeForge Agent" className="brand-logo" />
+              <span>GeForge Agent</span>
+            </div>
+          )}
+          <button
+            type="button"
+            className="pill-btn"
+            style={{ padding: '0 8px' }}
+            aria-label="Toggle sidebar"
+            onClick={() => setSidebarOpen(!sidebarOpen)}
+          >
+            {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+          </button>
+        </div>
+
+        <button type="button" className={`nav-btn ${view === 'chat' ? 'active' : ''}`} onClick={handleNewChat}>
+          <MessageSquarePlus size={16} />
+          {sidebarOpen && <span>New Chat</span>}
+        </button>
+
+        {sidebarOpen && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: 4 }}>
+            <div className="sidebar-section-label">My Bots</div>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ minHeight: 22, padding: '0 6px', fontSize: 11, border: 'none', background: 'transparent' }}
+              title="Open Bot Studio"
+              aria-label="Open Bot Studio"
+              onClick={() => setView('bots')}
+            >
+              <Plus size={13} />
+            </button>
+          </div>
+        )}
+        <div className="bot-roster">
+          {bots.map((b) => {
+            const av = avatarMap[b.id] || getDefaultAvatarForBot(b.id, b.role);
+            const isSel = b.id === selectedBotId && view === 'chat';
+            return (
+              <div key={b.id} className="bot-roster-row">
+                <button
+                  type="button"
+                  className={`bot-roster-item ${isSel ? 'active' : ''}`}
+                  style={{ flex: 1, minWidth: 0 }}
+                  title={`${b.name} (${b.role})`}
+                  onClick={() => {
+                    handleSelectBot(b.id);
+                    setView('chat');
+                  }}
+                >
+                  <GeminiBot3D
+                    shape={av.shape}
+                    finish={normalizeBotFinish(av.finish)}
+                    mood={b.id === selectedBotId ? activeBotMood : 'idle'}
+                    size={26}
+                  />
+                  {sidebarOpen && (
+                    <>
+                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {b.name}
+                      </span>
+                      {b.id === selectedBotId && <span className="bot-dot" />}
+                    </>
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <button type="button" className={`nav-btn ${view === 'bots' ? 'active' : ''}`} onClick={() => setView('bots')}>
+          <SlidersHorizontal size={16} />
+          {sidebarOpen && <span>Bot Studio</span>}
+        </button>
+        <button type="button" className={`nav-btn ${view === 'models' ? 'active' : ''}`} onClick={() => setView('models')}>
+          <Cpu size={16} />
+          {sidebarOpen && <span>Models</span>}
+        </button>
+        <button type="button" className={`nav-btn ${view === 'extensions' ? 'active' : ''}`} onClick={() => setView('extensions')}>
+          <Puzzle size={16} />
+          {sidebarOpen && <span>Skills &amp; MCP</span>}
+        </button>
+        <button type="button" className={`nav-btn ${view === 'schedules' ? 'active' : ''}`} onClick={() => setView('schedules')}>
+          <CalendarClock size={16} />
+          {sidebarOpen && <span>Schedules</span>}
+        </button>
+        <button
+          type="button"
+          className={`nav-btn ${view === 'analytics' ? 'active' : ''}`}
+          data-testid="nav-analytics-btn"
+          onClick={() => setView('analytics')}
+        >
+          <BarChart3 size={16} />
+          {sidebarOpen && <span>Analytics</span>}
+        </button>
+
+        {sidebarOpen && conversations.length > 0 && (
+          <div style={{ flex: 1, minHeight: 60, overflowY: 'auto', marginTop: 4, borderTop: '1px solid var(--border)', paddingTop: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px 6px' }}>
+              <div style={{ fontSize: 11, color: 'var(--text-subtle)' }}>Chats</div>
+              <div className="chat-filter-pills">
+                <button
+                  type="button"
+                  className={`chat-filter-pill ${chatFilter === 'active' ? 'active' : ''}`}
+                  data-testid="chats-filter-active"
+                  onClick={() => setChatFilter('active')}
+                >
+                  Active
+                </button>
+                <button
+                  type="button"
+                  className={`chat-filter-pill ${chatFilter === 'archived' ? 'active' : ''}`}
+                  data-testid="chats-filter-archived"
+                  onClick={() => setChatFilter('archived')}
+                >
+                  Archived
+                </button>
+              </div>
+            </div>
+            {filteredConversations.slice(0, 20).map((c) => {
+              const bgBadge = convBadgeMap[c.id];
+              return (
+              <div
+                key={c.id}
+                className={`conv-row-wrap ${c.id === activeConvId ? 'active' : ''}`}
+                data-testid={`conv-row-${c.id}`}
+              >
+                <button
+                  type="button"
+                  className={`nav-btn ${c.id === activeConvId ? 'active' : ''}`}
+                  style={{ flex: 1, minWidth: 0 }}
+                  onClick={() => void handleSelectConversation(c)}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
+                  {bgBadge && (
+                    <span
+                      className={`conv-bg-badge ${bgBadge}`}
+                      data-testid={`conv-badge-${c.id}`}
+                      title={`Background status: ${bgBadge}`}
+                    >
+                      {bgBadge === 'waiting_approval'
+                        ? 'Needs Approval'
+                        : bgBadge === 'waiting_handover'
+                          ? 'Handover'
+                          : bgBadge === 'waiting_choice'
+                            ? 'Choice Needed'
+                            : bgBadge === 'queued'
+                              ? 'Queued'
+                              : bgBadge === 'running'
+                                ? 'Running'
+                                : bgBadge === 'completed'
+                                  ? 'Done'
+                                  : 'Failed'}
+                    </span>
+                  )}
+                </button>
+                <div className="conv-row-actions">
+                  <button
+                    type="button"
+                    className="conv-action-btn"
+                    title={c.archived_at ? 'Unarchive chat' : 'Archive chat'}
+                    aria-label={c.archived_at ? 'Unarchive chat' : 'Archive chat'}
+                    data-testid={`archive-conv-${c.id}`}
+                    onClick={() => void handleArchiveConversation(c, !c.archived_at)}
+                  >
+                    {c.archived_at ? <ArchiveRestore size={12} /> : <Archive size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="conv-action-btn danger"
+                    title="Delete chat permanently"
+                    aria-label="Delete chat permanently"
+                    data-testid={`delete-conv-${c.id}`}
+                    onClick={() => setConfirmDeleteConv({ id: c.id, title: c.title || 'Chat' })}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div style={{ marginTop: 'auto', display: 'grid', gap: 6, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+          <button
+            type="button"
+            className="account-dock"
+            data-testid="google-auth-btn"
+            onClick={() => setShowGoogleAuthModal(true)}
+            title="Sign in with Google"
+          >
+            {googleAuthStatus?.signed_in && googleAuthStatus.user ? (
+              googleAuthStatus.user.picture && !sidebarAvatarFailed ? (
+                <img
+                  src={googleAuthStatus.user.picture}
+                  alt={googleAuthStatus.user.name}
+                  referrerPolicy="no-referrer"
+                  onError={() => setSidebarAvatarFailed(true)}
+                  style={{ width: 26, height: 26, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }}
+                />
+              ) : (
+                <span className="avatar-fallback">
+                  {googleAuthStatus.user.name.slice(0, 1).toUpperCase()}
+                </span>
+              )
+            ) : (
+              <span className="avatar-fallback">G</span>
+            )}
+            {sidebarOpen && (
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div
+                  className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
+                  style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                >
+                  {googleAuthStatus?.signed_in && googleAuthStatus.user
+                    ? googleAuthStatus.user.name
+                    : 'Sign in with Google'}
+                </div>
+                <div
+                  className={googleAuthStatus?.signed_in && googleAuthStatus.user ? 'privacy-sensitive' : ''}
+                  style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                >
+                  {googleAuthStatus?.signed_in && googleAuthStatus.user
+                    ? googleAuthStatus.user.email
+                    : 'One-click desktop sign-in'}
+                </div>
+              </div>
+            )}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${view === 'settings' ? 'active' : ''}`}
+            data-testid="nav-settings-btn"
+            onClick={() => setView('settings')}
+          >
+            <Settings size={16} />
+            {sidebarOpen && <span>Settings</span>}
+          </button>
+        </div>
+      </aside>
+
+      <main className="main-area">
+        <header className="global-workspace-bar" data-testid="global-workspace-bar">
+          <div className="topbar-group">
+            <button type="button" className="pill-btn" data-testid="pick-workspace-btn" onClick={handlePickWorkspace}>
+              <FolderOpen size={14} />
+              <span className={workspaceRoot ? 'privacy-sensitive' : ''}>
+                {workspaceRoot ? workspaceRoot.split(/[/\\]/).pop() : 'Select Project'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={`pill-btn ${codePanelOpen ? 'primary' : ''}`}
+              data-testid="toggle-code-panel-btn"
+              onClick={async () => {
+                const next = !codePanelOpen;
+                setCodePanelOpen(next);
+                if (next) setRightToolsOpen(false);
+                if (next && client && workspaceRoot) {
+                  await refreshWorkspaceTree(client, workspaceRoot);
+                }
+              }}
+            >
+              <Code2 size={14} />
+              <span>Code / Files</span>
+              {changedCount > 0 && (
+                <span className="badge ok" style={{ marginLeft: 2 }}>
+                  {changedCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className={`pill-btn ${showBrowserDock ? 'primary' : ''}`}
+              data-testid="toggle-browser-dock-btn"
+              aria-pressed={showBrowserDock}
+              title="Toggle live CDP Browser Dock & Session Handover"
+              onClick={() => {
+                setView('chat');
+                setBrowserDockOpen((prev) => !prev);
+              }}
+            >
+              <Globe size={14} />
+              <span>Browser</span>
+              {pendingHandover && <span className="bot-dot" />}
+            </button>
+          </div>
+
+          <div className="topbar-group">
+            <button
+              type="button"
+              className={`pill-btn ${privacyBlur ? 'primary' : ''}`}
+              data-testid="privacy-blur-toggle-btn"
+              aria-pressed={privacyBlur}
+              onClick={() => setPrivacyBlur((prev) => !prev)}
+              title="Streamer Safe Screen Mode — blur emails, paths, quota numbers & secrets"
+            >
+              {privacyBlur ? <ShieldOff size={14} /> : <Shield size={14} />}
+              <span>{privacyBlur ? 'Privacy On' : 'Privacy'}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`pill-btn ${petVisible ? 'primary' : ''}`}
+              data-testid="topbar-pet-btn"
+              onClick={() => void handleTogglePet()}
+              title="Pop out / hide animated Desktop Pet"
+            >
+              <Bot size={14} />
+              <span>Pet</span>
+            </button>
+
+            <button
+              type="button"
+              className="pill-btn num-tabular"
+              data-testid="context-meter-btn"
+              onClick={() => setShowContextModal(true)}
+            >
+              <Gauge size={14} />
+              <span>
+                {contextBreakdown?.context_limit
+                  ? `${contextBreakdown.usage_percent}% context`
+                  : `${contextBreakdown?.next_request_total || 0} tok (Est.)`}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={`pill-btn ${rightToolsOpen ? 'primary' : ''}`}
+              data-testid="right-tools-toggle-btn"
+              aria-expanded={rightToolsOpen}
+              aria-label={rightToolsOpen ? 'Hide Tools Sidebar' : 'Open Tools Sidebar'}
+              title="Toggle Tools Sidebar (Commands, Filmstrip, Checkpoints, Bot Computer, Region Snip)"
+              onClick={() => setRightToolsOpen((v) => !v)}
+            >
+              {rightToolsOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+              <span>Tools</span>
+              {(filmstripOpen ||
+                checkpointsOpen ||
+                computerMode ||
+                botComputerState?.active ||
+                Boolean(isolateWorktreeByConv[activeConvId])) && <span className="bot-dot" />}
+            </button>
+          </div>
+        </header>
+
+        {updateInfo?.has_update && !updateBannerDismissed && (
+          <div className="update-banner" data-testid="update-available-banner">
+            <Download size={15} />
+            <span>
+              <strong>Update v{updateInfo.latest_version} ready</strong>
+              {updateInfo.notes ? ` — ${updateInfo.notes.slice(0, 120)}` : ' — Restart & apply seamlessly'}
+            </span>
+            <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid="update-restart-btn"
+                disabled={installingUpdate}
+                onClick={() => void handleInstallUpdate()}
+              >
+                {installingUpdate ? 'Updating...' : 'Restart & Update'}
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                data-testid="update-dismiss-btn"
+                aria-label="Dismiss update notification"
+                onClick={() => setUpdateBannerDismissed(true)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {bgNotifications.map((notif) => (
+          <div
+            key={notif.convId}
+            className={`bg-run-toast ${notif.status}`}
+            data-testid="bg-run-notification"
+          >
+            <span className="badge">
+              {notif.status === 'waiting_approval'
+                ? 'Approval Needed'
+                : notif.status === 'waiting_handover'
+                  ? 'Handover Needed'
+                  : notif.status === 'waiting_choice'
+                    ? 'Choice Needed'
+                    : notif.status === 'completed'
+                      ? 'Completed'
+                      : 'Failed'}
+            </span>
+            <span style={{ fontWeight: 600 }}>{notif.title}</span>
+            {notif.preview && <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{notif.preview}</span>}
+            <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                data-testid={`bg-notif-open-${notif.convId}`}
+                onClick={() => {
+                  const targetConv = conversations.find((c) => c.id === notif.convId) || {
+                    id: notif.convId,
+                    title: notif.title,
+                  };
+                  setBgNotifications((prev) => prev.filter((n) => n.convId !== notif.convId));
+                  void handleSelectConversation(targetConv);
+                }}
+              >
+                Open Chat
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                aria-label="Dismiss background notification"
+                onClick={() => setBgNotifications((prev) => prev.filter((n) => n.convId !== notif.convId))}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+        ))}
+
+        {exportStatusMsg && (
+          <div className="bg-run-toast completed" data-testid="export-html-status">
+            <FileDown size={14} />
+            <span className="privacy-sensitive">{exportStatusMsg}</span>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ marginLeft: 'auto' }}
+              aria-label="Close export notice"
+              onClick={() => setExportStatusMsg('')}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+
+        {worktreeNotice && (
+          <div className="bg-run-toast completed" data-testid="worktree-notice-banner">
+            <GitBranch size={14} />
+            <span>{worktreeNotice}</span>
+            <button
+              type="button"
+              className="pill-btn"
+              style={{ marginLeft: 'auto' }}
+              aria-label="Close worktree notice"
+              onClick={() => setWorktreeNotice('')}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
+
+        {(() => {
+          const activeWt =
+            worktrees.find((w) => w.conversation_id === activeConvId) ||
+            (worktrees.length > 0 && isolateWorktreeByConv[activeConvId] ? worktrees[0] : null);
+          if (!activeWt || !workspaceRoot) return null;
+          return (
+            <div className="worktree-active-bar" data-testid="worktree-active-badge">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                <GitBranch size={14} color="var(--accent-blue)" />
+                <strong style={{ fontSize: 12 }}>Worktree: {activeWt.branch}</strong>
+                <span style={{ fontSize: 11, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+                  {activeWt.worktree_path}
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 6, marginLeft: 'auto' }}>
+                <button
+                  type="button"
+                  className="pill-btn primary"
+                  style={{ minHeight: 24, fontSize: 11.5 }}
+                  data-testid="worktree-merge-btn"
+                  disabled={worktreeBusy !== null}
+                  onClick={() => void handleMergeWorktree(activeWt)}
+                >
+                  <GitMerge size={12} /> Merge
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 24, fontSize: 11.5 }}
+                  data-testid="worktree-discard-btn"
+                  disabled={worktreeBusy !== null}
+                  onClick={() => void handleDiscardWorktree(activeWt)}
+                >
+                  <Trash2 size={12} /> Discard
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {client && checkpointsOpen && (
+          <CheckpointsDrawer
+            open={checkpointsOpen}
+            client={client}
+            workspaceRoot={workspaceRoot}
+            onClose={() => setCheckpointsOpen(false)}
+            onRestored={() => {
+              setCodeRefreshNonce((n) => n + 1);
+              if (workspaceRoot) void refreshWorkspaceTree(client, workspaceRoot);
+            }}
+          />
+        )}
+
+        {externalEdits.length > 0 && (
+          <div className="external-edits-banner" data-testid="external-edits-banner" role="status">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+              <span className="badge blue">External Edits ({externalEdits.length})</span>
+              <span style={{ fontSize: 12 }}>
+                Modified on disk:{' '}
+                <code style={{ fontFamily: 'var(--font-mono)' }}>
+                  {externalEdits.map((e) => e.path).join(', ')}
+                </code>
+              </span>
+            </div>
+            <div style={{ display: 'flex', gap: 6, marginLeft: 'auto', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                style={{ minHeight: 25, fontSize: 11.5 }}
+                data-testid="external-edit-include-btn"
+                onClick={() => void handleIncludeExternalEdits()}
+              >
+                Include in Context
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                style={{ minHeight: 25, fontSize: 11.5 }}
+                data-testid="external-edit-dismiss-btn"
+                onClick={() => void handleDismissExternalEdits()}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div
+          ref={workspaceSplitRef}
+          className={`workspace-split ${isResizingSplit ? 'split-resizing' : ''}`}
+          style={
+            {
+              '--code-panel-width': `${codePanelWidth}px`,
+              '--code-panel-height': `${codePanelHeight}px`,
+            } as React.CSSProperties
+          }
+        >
+          <div className="chat-column">
+            {view === 'chat' && (
+              <>
+                <BotDesktopPanel
+                  state={botComputerState}
+                  busy={botDesktopBusy}
+                  fallbackBotName={activeBot?.name || 'Gemini'}
+                  onClose={handleCloseBotComputer}
+                />
+                {client && showBrowserDock && (
+                  <div className="browser-dock-wrap" data-testid="browser-dock-host">
+                    <BrowserDockBar
+                      client={browserDockClient || client}
+                      workspaceRoot={workspaceRoot}
+                      activeRunId={activeRunId}
+                      selectedProfileId={selectedBrowserProfileId}
+                      onSelectProfileId={setSelectedBrowserProfileId}
+                      autoVerify={autoVerify}
+                      onToggleAutoVerify={() => setAutoVerify((v) => !v)}
+                      pendingHandover={pendingHandover}
+                      onHandoverResumed={(resumedIds) => {
+                        const cid = activeConvIdRef.current;
+                        if (Array.isArray(resumedIds) && resumedIds.length > 0) {
+                          setPendingHandoverByConv((prev) => {
+                            const copy = { ...prev };
+                            for (const [k, v] of Object.entries(copy)) {
+                              if (v?.run_id && resumedIds.includes(v.run_id)) {
+                                copy[k] = null;
+                              }
+                            }
+                            copy[cid] = null;
+                            return copy;
+                          });
+                        } else {
+                          setPendingHandoverForConv(cid, null);
+                        }
+                        setRunStatusForConv(cid, (cur) => ({
+                          state: cur.state === 'waiting_handover' ? 'running' : cur.state,
+                          text: 'Browser handover resumed — continuing run',
+                        }));
+                      }}
+                      onElementPicked={(el, promptSnippet) => {
+                        const targetConvId = activeConvIdRef.current;
+                        if (promptSnippet) {
+                          setDraftByConv((prev) => {
+                            const existing = prev[targetConvId] ?? '';
+                            return {
+                              ...prev,
+                              [targetConvId]: existing
+                                ? `${existing.trimEnd()}\n${promptSnippet}`
+                                : promptSnippet,
+                            };
+                          });
+                        }
+                        const topHint = el?.matched_source_hints?.[0];
+                        if (topHint?.file) {
+                          setActiveCodeFile(topHint.file);
+                          setAiHighlightRange(
+                            topHint.line > 0
+                              ? { start: topHint.line, end: topHint.line + 12 }
+                              : null,
+                          );
+                          setRequestedCodeTab('code');
+                          setCodeTabNonce((n) => n + 1);
+                          setCodePanelOpen(true);
+                          if (client && workspaceRoot) {
+                            void refreshWorkspaceTree(client, workspaceRoot);
+                          }
+                        }
+                        composerInputRef.current?.focus();
+                      }}
+                      onSendPrompt={(promptStr) => {
+                        setCurrentDraft(promptStr);
+                        composerInputRef.current?.focus();
+                      }}
+                      onDispatchPrompt={(promptStr) => {
+                        void handleSend(undefined, promptStr);
+                      }}
+                      defaultUrl={previewDefaultUrl || undefined}
+                      compact
+                    />
+                  </div>
+                )}
+                {client && filmstripOpen && (
+                  <div className="filmstrip-drawer-wrap" data-testid="action-filmstrip-host">
+                    <ActionFilmstripDrawer
+                      client={client}
+                      runId={activeRunId || lastRunId || null}
+                      open={filmstripOpen}
+                      onClose={() => setFilmstripOpen(false)}
+                      liveEvents={runEvents}
+                    />
+                  </div>
+                )}
+                <div className={`chat-stage ${isHomeEmpty ? 'empty-stage' : ''}`}>
+                  <div className="reading-column">
+                    {isHomeEmpty ? (
+                      <div className="hero-bot-stage">
+                        <div className="hero-bot-backdrop">
+                          <GeminiBot3D
+                            shape={activeBotAvatar.shape}
+                            finish={normalizeBotFinish(activeBotAvatar.finish)}
+                            mood={activeBotMood}
+                            size={128}
+                            interactive
+                            label={`${activeBot?.name || 'Gemini'}`}
+                          />
+                        </div>
+                        <span className="badge" data-testid="hero-bot-name" style={{ marginTop: 6 }}>
+                          {activeBot?.name || 'Gemini'}
+                        </span>
+                        <h1>What are we building?</h1>
+                        <p>Ask anything or open a project folder to run an autonomous coding agent.</p>
+                        {runStatusText && (
+                          <div
+                            className={`hero-status-pill ${runStatusState === 'error' ? 'error' : ''}`}
+                            data-testid="hero-status-notice"
+                            style={{
+                              marginTop: 10,
+                              fontSize: 12.5,
+                              padding: '6px 12px',
+                              borderRadius: 999,
+                              border: '1px solid var(--border)',
+                              background: 'var(--chrome)',
+                              color: runStatusState === 'error' ? 'var(--danger)' : 'var(--accent-blue)',
+                            }}
+                          >
+                            {runStatusText}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="messages-viewport-wrap">
+                        <div className="messages-scroll" ref={messagesScrollRef}>
+                          {messages.map((m) =>
+                            m.role === 'user' ? (
+                              <div key={m.id} className="msg-user" data-msg-id={m.id}>
+                                <div className="msg-user-text">
+                                  {splitContextAndBotMentions(m.content, botNamesList).map((part, pIdx) =>
+                                    part.kind === 'bot_mention' ? (
+                                      <span key={pIdx} className="mention-bot-blue">
+                                        {part.text}
+                                      </span>
+                                    ) : part.kind === 'context_tag' ? (
+                                      <span key={pIdx} className="mention-context-chip">
+                                        {part.text}
+                                      </span>
+                                    ) : (
+                                      <React.Fragment key={pIdx}>{part.text}</React.Fragment>
+                                    ),
+                                  )}
+                                </div>
+                                {m.attachments && m.attachments.length > 0 && (
+                                  <>
+                                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
+                                      Attached: {m.attachments.map((a) => `${a.name} (${Math.max(1, Math.ceil(a.size / 1024))} KB)`).join(', ')}
+                                    </div>
+                                    {m.attachments.some((a) => a.preview_url) && (
+                                      <div className="msg-image-grid">
+                                        {m.attachments.map(
+                                          (a, idx) =>
+                                            a.preview_url && (
+                                              <img
+                                                key={idx}
+                                                src={a.preview_url}
+                                                alt={a.name}
+                                                className="msg-image-preview"
+                                              />
+                                            ),
+                                        )}
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            ) : (() => {
+                              const msgTelemetry = runTelemetryByMsgId[m.id];
+                              const showThinkingDrawer = Boolean(
+                                m.streaming ||
+                                  m.reasoning_summary?.trim() ||
+                                  msgTelemetry ||
+                                  m.tokens_per_sec ||
+                                  m.ttft_ms ||
+                                  m.total_ms ||
+                                  m.usage,
+                              );
+                              return (
+                              <div key={m.id} className="msg-assistant">
+                                {showThinkingDrawer && (
+                                  <ThinkingDrawer
+                                    reasoning={m.reasoning_summary}
+                                    isStreaming={Boolean(m.streaming)}
+                                    activeStepText={m.streaming ? runStatusText : ''}
+                                    modelId={msgTelemetry?.modelId ?? m.model_id ?? null}
+                                    reasoningEffort={msgTelemetry?.reasoningEffort ?? m.reasoning_effort ?? null}
+                                    adaptiveMode={Boolean(msgTelemetry?.adaptiveMode ?? m.adaptive_mode)}
+                                    tokensPerSec={msgTelemetry?.tokensPerSec ?? m.tokens_per_sec ?? null}
+                                    ttftMs={msgTelemetry?.ttftMs ?? m.ttft_ms ?? null}
+                                    thinkingMs={msgTelemetry?.thinkingMs ?? m.thinking_ms ?? null}
+                                    llmMs={msgTelemetry?.llmMs ?? m.llm_ms ?? null}
+                                    toolMs={msgTelemetry?.toolMs ?? m.tool_ms ?? null}
+                                    totalMs={msgTelemetry?.totalMs ?? m.total_ms ?? null}
+                                    usage={msgTelemetry?.usage ?? m.usage ?? null}
+                                    steps={msgTelemetry?.steps || []}
+                                    startedAtMs={msgTelemetry?.startedAtMs ?? null}
+                                  />
+                                )}
+                                {m.content && (
+                                  <div
+                                    className="reading-prose"
+                                    dangerouslySetInnerHTML={{
+                                      __html: renderSafeMarkdown(m.content, Boolean(m.streaming), botNamesList),
+                                    }}
+                                  />
+                                )}
+                                {m.folder_tree && (
+                                  <FolderTreeViewer
+                                    tree={m.folder_tree}
+                                    onOpenFile={(rel) => {
+                                      setActiveCodeFile(rel);
+                                      setCodePanelOpen(true);
+                                    }}
+                                  />
+                                )}
+                                {!m.streaming && m.worker_reports && m.worker_reports.length > 0 && (
+                                  <details className="worker-reports-panel" data-testid="worker-reports-panel" open>
+                                    <summary className="panel-details-summary">
+                                      <Users size={13} />
+                                      <span>Team Bot Reports ({m.worker_reports.length})</span>
+                                    </summary>
+                                    <div className="worker-reports-list">
+                                      {m.worker_reports.map((rep, rIdx) => {
+                                        const targetName = rep.bot_name || rep.bot_slug || rep.bot_id || 'Worker';
+                                        const repSlugLower = (rep.bot_slug || '').toLowerCase();
+                                        const callerName = rep.caller_bot_name || m.bot_name || activeBot?.name || 'Gemini';
+                                        const rawAskedGoal = (rep.delegated_goal || rep.goal || '').replace(/\s+/g, ' ').trim();
+                                        const askedGoal =
+                                          rawAskedGoal.length > 160 ? `${rawAskedGoal.slice(0, 157)}...` : rawAskedGoal;
+                                        const joinText = rep.joined_notice || `${targetName} joined the conversation`;
+                                        const reportBody = rep.report || rep.summary || '';
+                                        const matchedBot = bots.find(
+                                          (b) =>
+                                            (rep.bot_id && b.id === rep.bot_id) ||
+                                            (repSlugLower && b.slug.toLowerCase() === repSlugLower) ||
+                                            b.name.toLowerCase() === targetName.toLowerCase(),
+                                        );
+                                        const repAvatar = matchedBot
+                                          ? avatarMap[matchedBot.id] || getDefaultAvatarForBot(matchedBot.id, matchedBot.role)
+                                          : getDefaultAvatarForBot(rep.bot_id || rep.bot_slug || targetName);
+
+                                        return (
+                                          <div key={rep.task_id || rIdx} className="worker-report-card">
+                                            <div className="bot-ping-header" data-testid="bot-ping-header">
+                                              <strong>{callerName}</strong>{' '}
+                                              <span className="bot-ping-arrow">&rarr;</span>{' '}
+                                              <span className="mention-bot-blue">@{targetName}</span>
+                                              {rep.phase && <span className="badge blue" style={{ marginLeft: 6 }}>{rep.phase}</span>}
+                                              {askedGoal && <span className="bot-ping-goal">: {askedGoal}</span>}
+                                            </div>
+                                            <div className="bot-join-banner" data-testid="bot-join-banner">
+                                              <Bot size={13} />
+                                              <span>{joinText}</span>
+                                            </div>
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'space-between', flexWrap: 'wrap', minWidth: 0 }}>
+                                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+                                                <GeminiBot3D
+                                                  shape={repAvatar.shape}
+                                                  finish={normalizeBotFinish(repAvatar.finish)}
+                                                  mood="happy"
+                                                  size={26}
+                                                />
+                                                <span className="badge">{targetName}</span>
+                                              </div>
+                                              <span className="badge ok" style={{ flexShrink: 0 }}>Reported</span>
+                                            </div>
+                                            {reportBody && (
+                                              <div
+                                                className="reading-prose worker-report-markdown"
+                                                data-testid="worker-report-markdown"
+                                                dangerouslySetInnerHTML={{
+                                                  __html: renderSafeMarkdown(reportBody, false, botNamesList),
+                                                }}
+                                              />
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </details>
+                                )}
+                                {m.citations && m.citations.length > 0 && (
+                                  <details className="citations-panel" data-testid="citations-panel" open>
+                                    <summary className="panel-details-summary">
+                                      <Globe size={13} />
+                                      <span>Searched Sites &amp; Results ({m.citations.length})</span>
+                                    </summary>
+                                    <div className="citations-list">
+                                      {m.citations.map((cit, cIdx) => {
+                                        let fallbackDomain = 'web';
+                                        try {
+                                          fallbackDomain = new URL(cit.canonical_url).hostname.replace(/^www\./, '') || 'web';
+                                        } catch {
+                                          fallbackDomain = 'web';
+                                        }
+                                        const citDomain = cit.domain || fallbackDomain;
+                                        const citExcerpt = cit.excerpt || cit.verified_excerpt || cit.snippet;
+                                        return (
+                                          <div key={`${cit.canonical_url}:${cIdx}`} className="citation-card">
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                                              <span className="badge">{citDomain}</span>
+                                              {cit.provider && <span className="badge">{cit.provider}</span>}
+                                              <a
+                                                href={cit.canonical_url}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="citation-title-link"
+                                              >
+                                                <span>{cit.title || cit.canonical_url}</span>
+                                                <ExternalLink size={11} />
+                                              </a>
+                                            </div>
+                                            {citExcerpt && (
+                                              <div className="citation-excerpt">
+                                                {citExcerpt}
+                                              </div>
+                                            )}
+                                            {cit.access_note && (
+                                              <div className="citation-url" style={{ opacity: 0.78 }}>
+                                                {cit.access_note}
+                                              </div>
+                                            )}
+                                            <div className="citation-url">{cit.canonical_url}</div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </details>
+                                )}
+                                {m.content && !m.streaming && (
+                                  <div className="msg-assistant-tools">
+                                    {speakingError?.msgId === m.id && (
+                                      <span
+                                        className="voice-error-text"
+                                        data-testid={`voice-error-${m.id}`}
+                                        style={{ fontSize: 11.5, color: 'var(--danger)', marginRight: 'auto' }}
+                                      >
+                                        {speakingError.error}
+                                      </span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="msg-speak-btn"
+                                      data-testid={`export-html-msg-${m.id}`}
+                                      onClick={() => void handleExportMessageHtml(m)}
+                                      title="Export response as XSS-safe HTML Slides / Report"
+                                    >
+                                      <FileDown size={12} /> Export Slides / HTML
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`msg-speak-btn ${speakingMessageId === m.id ? 'speaking' : ''}`}
+                                      data-testid={`speak-msg-${m.id}`}
+                                      onClick={() => void speakAssistantText(m.id, m.content)}
+                                    >
+                                      {speakingMessageId === m.id ? (
+                                        <>
+                                          <VolumeX size={12} /> Stop Voice
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Volume2 size={12} /> Listen
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                              );
+                            })(),
+                          )}
+
+                          <LivePlanAndSubagents
+                            planSteps={livePlanSteps}
+                            subagents={liveSubagents}
+                            bots={bots}
+                            avatarMap={avatarMap}
+                            defaultCallerName={activeBot?.name || 'Gemini'}
+                            councilMode={effectiveCouncilMode}
+                            councilVerdict={councilVerdict}
+                          />
+
+                          {pendingApproval && (
+                            <ApprovalCard approval={pendingApproval} onDecide={handleApprovalDecision} />
+                          )}
+                          {pendingChoice && (
+                            <UserChoiceCard
+                              choice={pendingChoice}
+                              busy={choiceBusy}
+                              onSubmit={(p) => void handleUserChoiceSubmit(p)}
+                            />
+                          )}
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, maxWidth: '100%' }}>
+                            {(runStatusState !== 'idle' || runStatusText) && (
+                              <GeminiBot3D
+                                shape={activeBotAvatar.shape}
+                                finish={normalizeBotFinish(activeBotAvatar.finish)}
+                                mood={activeBotMood}
+                                size={36}
+                              />
+                            )}
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <ActivityVisualizer state={visualizerStatusState} statusText={runStatusText} recentEvents={runEvents} />
+                            </div>
+                          </div>
+
+                          {failedTerminalOutput && (
+                            <div className="terminal-output-card failed" data-testid="failed-terminal-card">
+                              <div className="terminal-output-head">
+                                <span>
+                                  Command failed (exit {failedTerminalOutput.exitCode}): <code>{failedTerminalOutput.command}</code>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="pill-btn primary"
+                                  data-testid="fix-terminal-error-btn"
+                                  onClick={() => {
+                                    const snippet = `Fix this terminal error (exit code ${failedTerminalOutput.exitCode}) from \`${failedTerminalOutput.command}\`:\n\`\`\`\n${failedTerminalOutput.output.slice(0, 1800)}\n\`\`\``;
+                                    setCurrentDraft(snippet);
+                                    setFailedTermForConv(activeConvIdRef.current, null);
+                                    composerInputRef.current?.focus();
+                                  }}
+                                >
+                                  <Wrench size={12} /> Fix Error with Bot
+                                </button>
+                              </div>
+                              <pre className="terminal-output-pre">{failedTerminalOutput.output.slice(0, 800)}</pre>
+                            </div>
+                          )}
+                          <div ref={messagesEndRef} />
+                        </div>
+                      </div>
+                    )}
+
+                    <div
+                      className={`composer-shell ${dragOverComposer ? 'drag-active' : ''}`}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDragOverComposer(true);
+                      }}
+                      onDragLeave={() => setDragOverComposer(false)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragOverComposer(false);
+                        if (e.dataTransfer?.files?.length) {
+                          processAttachedFiles(e.dataTransfer.files);
+                        }
+                      }}
+                    >
+                      {queuedRuns.length > 0 && (
+                        <div className="chat-queue-bar" data-testid="chat-queue-bar">
+                          <span className="badge" style={{ flexShrink: 0 }}>
+                            Queued ({queuedRuns.length})
+                          </span>
+                          <div className="chat-queue-items">
+                            {queuedRuns.map((qItem, qIdx) => (
+                              <span
+                                key={qItem.run_id}
+                                className="chat-queue-chip"
+                                data-testid={`queued-run-${qItem.run_id}`}
+                              >
+                                <span className="chat-queue-pos">#{qItem.position ?? qIdx + 1}</span>
+                                <span className="chat-queue-text" title={qItem.goal}>
+                                  {qItem.goal}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="attachment-remove-btn"
+                                  data-testid={`cancel-queued-run-${qItem.run_id}`}
+                                  aria-label={`Cancel queued task ${qItem.goal}`}
+                                  onClick={() => void handleCancelQueuedRun(qItem.run_id, activeConvId)}
+                                >
+                                  <X size={11} />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {!isSignedIn && selectedProviderId === 'gemini_studio' && (
+                        <div className="auth-gate-bar" data-testid="auth-required-banner">
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                            <Lock size={13} />
+                            <span>Sign in with Google to run Gemini 4 AI models.</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            style={{ minHeight: 26, fontSize: 11.5, padding: '0 10px' }}
+                            onClick={() => setShowGoogleAuthModal(true)}
+                          >
+                            Sign in
+                          </button>
+                        </div>
+                      )}
+
+                      {attachments.length > 0 && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                          {attachments.map((a, idx) => (
+                            <span key={idx} className="attachment-pill">
+                              {a.kind === 'image' ? (
+                                <img src={a.content} alt={a.name} className="attachment-thumb" />
+                              ) : (
+                                <ImageIcon size={12} style={{ color: 'var(--text-muted)', display: 'none' }} />
+                              )}
+                              <span>
+                                {a.name} ({Math.max(1, Math.ceil(a.size / 1024))} KB)
+                              </span>
+                              <button
+                                type="button"
+                                className="attachment-remove-btn"
+                                aria-label={`Remove ${a.name}`}
+                                onClick={() => setCurrentAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                              >
+                                <X size={12} />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {(goalMode || boostMode || teamworkMode || swarmMode || councilMode || nightshiftMode || browserMode || computerMode || autoVerify) && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                          {goalMode && (
+                            <span className="composer-mode-chip" data-testid="goal-mode-active-chip">
+                              Goal Mode Active
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Goal Mode" onClick={() => setGoalMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {boostMode && (
+                            <span className="composer-mode-chip" data-testid="boost-mode-active-chip">
+                              <Sparkles size={11} /> Boost Active
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Boost Mode" onClick={() => setBoostMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {teamworkMode && (
+                            <span className="composer-mode-chip" data-testid="teamwork-mode-active-chip">
+                              <Users size={11} /> Teamwork
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Teamwork" onClick={() => setTeamworkMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {swarmMode && (
+                            <span className="composer-mode-chip" data-testid="swarm-mode-active-chip">
+                              Swarm Parallel
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Swarm" onClick={() => setSwarmMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {councilMode && (
+                            <span className="composer-mode-chip" data-testid="council-mode-active-chip">
+                              <Scale size={11} /> Council Debate
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Council" onClick={() => setCouncilMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {nightshiftMode && (
+                            <span className="composer-mode-chip" data-testid="nightshift-mode-active-chip">
+                              <Moon size={11} /> Nightshift Sweep
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Nightshift" onClick={() => setNightshiftMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {browserMode && (
+                            <span className="composer-mode-chip" data-testid="browser-mode-active-chip">
+                              Browser Mode
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Browser" onClick={() => setBrowserMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {computerMode && (
+                            <span className="composer-mode-chip" data-testid="computer-mode-active-chip">
+                              Computer Use (Blue)
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Computer Use" onClick={() => setComputerMode(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                          {autoVerify && (
+                            <span className="composer-mode-chip" data-testid="verify-mode-active-chip">
+                              Auto-Verify
+                              <button type="button" className="attachment-remove-btn" aria-label="Exit Auto-Verify" onClick={() => setAutoVerify(false)}>
+                                <X size={11} />
+                              </button>
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {paletteState.items.length > 0 && (
+                        <div className="slash-menu" role="listbox" data-testid="slash-command-menu">
+                          {paletteState.items.map((item, idx) => (
+                            <button
+                              key={item.key}
+                              type="button"
+                              role="option"
+                              aria-selected={idx === paletteIndex}
+                              className={`slash-menu-item ${idx === paletteIndex ? 'active' : ''}`}
+                              onClick={() => applyPaletteSelection(item)}
+                            >
+                              <strong>{item.label}</strong>
+                              <span className="slash-menu-desc">{item.subtitle}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <textarea
+                        ref={composerInputRef}
+                        data-testid="composer-input"
+                        className="composer-textarea"
+                        placeholder="Ask anything, type /plan /goal /boost /swarm /council /nightshift /learn /computer, @bot or @skill... (Enter to send)"
+                        value={currentDraft}
+                        onChange={(e) => setCurrentDraft(e.target.value)}
+                        onPaste={handleComposerPaste}
+                        onCompositionStart={() => setIsComposingIme(true)}
+                        onCompositionEnd={() => setIsComposingIme(false)}
+                        onKeyDown={(e) => {
+                          if (paletteState.items.length > 0) {
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setPaletteIndex((prev) => (prev + 1) % paletteState.items.length);
+                              return;
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setPaletteIndex((prev) => (prev - 1 + paletteState.items.length) % paletteState.items.length);
+                              return;
+                            }
+                            if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !isComposingIme)) {
+                              e.preventDefault();
+                              applyPaletteSelection(paletteState.items[paletteIndex] || paletteState.items[0]);
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setCurrentDraft(currentDraft.slice(0, currentDraft.length - paletteState.token.length));
+                              return;
+                            }
+                          }
+                          if (e.key === 'Enter' && !e.shiftKey && !isComposingIme) {
+                            e.preventDefault();
+                            handleSend();
+                          }
+                        }}
+                      />
+
+                      <div className="composer-footer">
+                        <div className="composer-controls">
+                          <input
+                            ref={fileInputRef}
+                            type="file"
+                            multiple
+                            accept="image/*,.xlsx,.xls,.ods,.pdf,.docx,.zip,.txt,.md,.json,.ts,.tsx,.js,.jsx,.py,.rs,.html,.css,.scss,.yml,.yaml,.toml,.xml,.csv,.sql,.sh,.ps1,.log,.env,.c,.cpp,.h,.go,.java"
+                            style={{ display: 'none' }}
+                            onChange={handleAttachFile}
+                          />
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            style={{ minHeight: 29, fontSize: 12 }}
+                            aria-label="Attach files or images"
+                            data-testid="attach-file-btn"
+                            onClick={() => fileInputRef.current?.click()}
+                          >
+                            <Paperclip size={13} /> Attach
+                          </button>
+
+                          <StudioSelect
+                            compact
+                            placement="up"
+                            ariaLabel="Execution Mode"
+                            testId="execution-mode-select"
+                            value={executionMode}
+                            onChange={(val) => handleChangeExecutionMode(val as ExecutionMode)}
+                            options={[
+                              { value: 'execute', label: 'Execute' },
+                              { value: 'plan_only', label: 'Plan Only' },
+                            ]}
+                          />
+
+                          <StudioSelect
+                            compact
+                            placement="up"
+                            ariaLabel="Permission Profile"
+                            testId="permission-profile-select"
+                            value={permissionProfile}
+                            onChange={(val) => handleChangePermissionProfile(val as PermissionProfile)}
+                            options={[
+                              { value: 'ask_every_time', label: 'Ask Every Time' },
+                              { value: 'auto_approve', label: 'Auto Approve' },
+                              { value: 'full_access', label: 'Full Access' },
+                            ]}
+                          />
+
+                          <div ref={modelPopoverRef} style={{ position: 'relative' }}>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              style={{ minHeight: 29, fontSize: 12 }}
+                              data-testid="composer-model-btn"
+                              onClick={() => setShowModelPopover(!showModelPopover)}
+                              title="Switch Gemini 4 model"
+                            >
+                              <Cpu size={13} />
+                              <span>{formatModelDisplayName(selectedModelId, activeModelMeta)}</span>
+                              <ChevronDown size={11} />
+                            </button>
+
+                            {showModelPopover && (
+                              <div className="model-popover model-popover-up" data-testid="model-quick-popover">
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '2px 6px' }}>
+                                  Gemini 4 Models
+                                </div>
+                                {activeModelMeta &&
+                                  !gemini4Models.some(
+                                    (gm) =>
+                                      gm.id === activeModelMeta.id &&
+                                      gm.provider_id === activeModelMeta.provider_id,
+                                  ) && (
+                                    <button
+                                      type="button"
+                                      className="nav-btn active"
+                                      style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
+                                      onClick={() => setShowModelPopover(false)}
+                                    >
+                                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        {formatModelDisplayName(activeModelMeta.id, activeModelMeta)}
+                                      </span>
+                                      <span className="badge">Active</span>
+                                    </button>
+                                  )}
+                                {gemini4Models.map((m) => {
+                                  const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
+                                  return (
+                                    <button
+                                      key={`${m.provider_id}:${m.id}`}
+                                      type="button"
+                                      className={`nav-btn ${isSel ? 'active' : ''}`}
+                                      style={{ minHeight: 32, padding: '5px 8px', fontSize: 12.5 }}
+                                      onClick={() => {
+                                        setSelectedProviderId(m.provider_id);
+                                        setSelectedModelId(m.id);
+                                        const prefEffort = modelPrefs[m.id]?.reasoning_effort;
+                                        if (prefEffort) {
+                                          handleChangeReasoningEffort(prefEffort);
+                                        }
+                                        setShowModelPopover(false);
+                                        if (client) {
+                                          syncConvMeta(client, activeConvId, {
+                                            provider_id: m.provider_id,
+                                            model_id: m.id,
+                                          });
+                                        }
+                                      }}
+                                    >
+                                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                        {formatModelDisplayName(m.id, m)}
+                                      </span>
+                                      <span className="badge">GeForge 4</span>
+                                    </button>
+                                  );
+                                })}
+                                {readyExternalModels.length > 0 && (
+                                  <>
+                                    <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 6px 2px' }}>
+                                      Configured Providers
+                                    </div>
+                                    {readyExternalModels.map((m) => {
+                                      const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
+                                      return (
+                                        <button
+                                          key={`${m.provider_id}:${m.id}`}
+                                          type="button"
+                                          className={`nav-btn ${isSel ? 'active' : ''}`}
+                                          style={{ minHeight: 30, padding: '4px 8px', fontSize: 12 }}
+                                          onClick={() => {
+                                            setSelectedProviderId(m.provider_id);
+                                            setSelectedModelId(m.id);
+                                            const prefEffort = modelPrefs[m.id]?.reasoning_effort;
+                                            if (prefEffort) {
+                                              handleChangeReasoningEffort(prefEffort);
+                                            }
+                                            setShowModelPopover(false);
+                                            if (client) {
+                                              syncConvMeta(client, activeConvId, {
+                                                provider_id: m.provider_id,
+                                                model_id: m.id,
+                                              });
+                                            }
+                                          }}
+                                        >
+                                          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                            {formatModelDisplayName(m.id, m)}
+                                          </span>
+                                          <span className="badge">{m.provider_id}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  className="pill-btn"
+                                  style={{ justifyContent: 'center', marginTop: 4 }}
+                                  onClick={() => {
+                                    setShowModelPopover(false);
+                                    setView('models');
+                                  }}
+                                >
+                                  Configure models...
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <StudioSelect
+                            compact
+                            placement="up"
+                            ariaLabel="Reasoning Level"
+                            testId="reasoning-effort-select"
+                            value={reasoningEffort}
+                            onChange={(val) => handleChangeReasoningEffort(val as ReasoningEffort)}
+                            options={[
+                              { value: 'low', label: 'Low (Fast)' },
+                              { value: 'medium', label: 'Medium' },
+                              { value: 'high', label: 'High' },
+                              { value: 'adaptive', label: 'Adaptive' },
+                            ]}
+                          />
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <button
+                            type="button"
+                            className={`mic-btn ${isRecordingVoice ? 'recording' : ''}`}
+                            data-testid="voice-mic-btn"
+                            disabled={voiceBusy || Boolean(activeRunId) || sendingConvIdState === activeConvId}
+                            title={isRecordingVoice ? 'Click to stop & transcribe voice' : 'Speak prompt (Voice STT)'}
+                            onClick={() => void handleToggleRecordingVoice()}
+                          >
+                            {isRecordingVoice ? <MicOff size={14} /> : <Mic size={14} />}
+                            {isRecordingVoice && <span>Stop</span>}
+                          </button>
+
+                          {activeRunId ? (
+                            <>
+                              <button
+                                type="button"
+                                className="pill-btn primary"
+                                data-testid="queue-prompt-btn"
+                                disabled={(!currentDraft.trim() && attachments.length === 0) || sendingConvIdState === activeConvId}
+                                onClick={handleSend}
+                                title="Queue follow-up prompt to run right after the current task finishes"
+                              >
+                                Queue
+                              </button>
+                              <button type="button" className="pill-btn" data-testid="stop-run-btn" onClick={handleStop}>
+                                <Square size={12} /> Stop
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="send-circle-btn"
+                              data-testid="send-prompt-btn"
+                              aria-label="Send"
+                              title="Send"
+                              disabled={(!currentDraft.trim() && attachments.length === 0) || sendingConvIdState === activeConvId}
+                              onClick={handleSend}
+                            >
+                              <ArrowUp size={16} strokeWidth={2.2} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  {!isHomeEmpty && (
+                    <ChatMinimapRail
+                      messages={messages}
+                      scrollContainerRef={messagesScrollRef}
+                      reducedMotion={reducedMotion}
+                    />
+                  )}
+                </div>
+              </>
+            )}
+
+        {view === 'models' && client && (
+          <ModelsStudioView
+            client={client}
+            providers={providers}
+            models={models}
+            selectedProviderId={selectedProviderId}
+            selectedModelId={selectedModelId}
+            modelPrefs={modelPrefs}
+            onSaveModelPref={handleSaveModelPref}
+            onSelectModel={(pid, mid) => {
+              setSelectedProviderId(pid);
+              setSelectedModelId(mid);
+              syncConvMeta(client, activeConvId, { provider_id: pid, model_id: mid });
+              setView('chat');
+            }}
+            onReload={() => loadInitialData(client, true)}
+          />
+        )}
+
+        {view === 'bots' && client && (
+          <BotStudioView
+            client={client}
+            bots={bots}
+            selectedBotId={selectedBotId}
+            avatarMap={avatarMap}
+            onAvatarChange={handleAvatarChange}
+            onSelectForChat={(botId) => {
+              handleSelectBot(botId);
+              setView('chat');
+            }}
+            onReload={() => loadInitialData(client, true)}
+          />
+        )}
+
+        {view === 'analytics' && client && (
+          <AnalyticsView client={client} workspaceRoot={workspaceRoot} />
+        )}
+
+        {view === 'compare' && client && (
+          <CompareArenaView
+            prompt={comparePrompt}
+            arena={compareArena}
+            loading={compareLoading}
+            error={compareError}
+            models={models}
+            candidateA={compareCandidateA}
+            candidateB={compareCandidateB}
+            applyingWinner={compareApplyingWinner}
+            appliedNotice={compareAppliedNotice}
+            onChangeCandidateA={setCompareCandidateA}
+            onChangeCandidateB={setCompareCandidateB}
+            onRerunCompare={(p) => void runCompareArena(p)}
+            onApplyWinner={(arenaId, winner) => void handleApplyCompareWinner(arenaId, winner)}
+            onBackToChat={() => setView('chat')}
+          />
+        )}
+
+        {view === 'extensions' && client && (
+          <ExtensionsView client={client} workspaceRoot={workspaceRoot} />
+        )}
+
+        {view === 'schedules' && client && (
+          <SchedulesView client={client} workspaceRoot={workspaceRoot} />
+        )}
+
+        {view === 'settings' && client && (
+          <SettingsView
+            client={client}
+            workspaceRoot={workspaceRoot}
+            globalSystemPrompt={globalSystemPrompt}
+            workspaceSystemPrompt={workspaceSystemPrompt}
+            fontMode={fontMode}
+            fontSize={fontSize}
+            reducedMotion={reducedMotion}
+            googleAuthStatus={googleAuthStatus}
+            cloudAccount={cloudAccount}
+            voiceModel={voiceModel}
+            voiceName={voiceName}
+            petVisible={petVisible}
+            onTogglePet={() => void handleTogglePet()}
+            onChangeVoice={handleChangeVoice}
+            onOpenGoogleAuth={() => setShowGoogleAuthModal(true)}
+            onRefreshCloudAccount={() => refreshCloudAccount(client)}
+            onCloudAccountUpdated={(next) => setCloudAccount(next)}
+            updateInfo={updateInfo}
+            checkingUpdates={checkingUpdates}
+            installingUpdate={installingUpdate}
+            onCheckUpdates={() => runUpdateCheck(client)}
+            onInstallUpdate={handleInstallUpdate}
+            onSavePrompt={async (scope, val) => {
+              await client.req('/api/settings', {
+                method: 'PUT',
+                body: JSON.stringify({ scope, key: 'system_prompt', value: val }),
+              });
+              if (scope === 'global') setGlobalSystemPrompt(val);
+              else setWorkspaceSystemPrompt(val);
+            }}
+            onChangeAppearance={async (key, val) => {
+              if (key === 'font_mode') {
+                document.documentElement.setAttribute('data-font', val);
+                setFontMode(val as 'sans' | 'serif' | 'mono');
+              }
+              if (key === 'font_size') {
+                document.documentElement.style.setProperty('--prose-size', val);
+                setFontSize(val);
+              }
+              if (key === 'reduced_motion') {
+                document.documentElement.setAttribute('data-reduced-motion', val);
+                setReducedMotion(val === 'true');
+              }
+              await client.req('/api/settings', {
+                method: 'PUT',
+                body: JSON.stringify({ scope: 'global', key, value: val }),
+              });
+            }}
+          />
+        )}
+          </div>
+
+          {codePanelOpen && client && (
+            <>
+              <div
+                role="separator"
+                tabIndex={0}
+                aria-label="Resize workspace code panel"
+                aria-orientation={typeof window !== 'undefined' && window.innerWidth <= 1080 ? 'horizontal' : 'vertical'}
+                aria-valuenow={typeof window !== 'undefined' && window.innerWidth <= 1080 ? codePanelHeight : codePanelWidth}
+                data-testid="split-resizer-code"
+                className={`split-resizer-code ${isResizingSplit ? 'active' : ''}`}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  setIsResizingSplit(true);
+                }}
+                onKeyDown={(e) => {
+                  const container = workspaceSplitRef.current;
+                  if (!container) return;
+                  const rect = container.getBoundingClientRect();
+                  const isStacked =
+                    typeof window !== 'undefined' && window.matchMedia('(max-width: 1080px)').matches;
+                  if (isStacked && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+                    e.preventDefault();
+                    const isNarrow =
+                      typeof window !== 'undefined' && window.matchMedia('(max-width: 680px)').matches;
+                    const delta = e.key === 'ArrowUp' ? 24 : -24;
+                    setCodePanelHeight((prev) => {
+                      const nextH = clampSplitDimension(
+                        prev + delta,
+                        rect.height,
+                        isNarrow ? 160 : 180,
+                        isNarrow ? 160 : 220,
+                      );
+                      try {
+                        localStorage.setItem('gemini_bots_code_panel_height', String(nextH));
+                      } catch {}
+                      return nextH;
+                    });
+                  } else if (!isStacked && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+                    e.preventDefault();
+                    const delta = e.key === 'ArrowLeft' ? 24 : -24;
+                    setCodePanelWidth((prev) => {
+                      const nextW = clampSplitDimension(prev + delta, rect.width, 320, 340);
+                      try {
+                        localStorage.setItem('gemini_bots_code_panel_width', String(nextW));
+                      } catch {}
+                      return nextW;
+                    });
+                  }
+                }}
+              />
+              <WorkspaceCodePanel
+                client={client}
+                workspaceRoot={workspaceRoot}
+                tree={workspaceTree}
+                activeFilePath={activeCodeFile}
+                changedFiles={changedFiles}
+                highlightRange={aiHighlightRange}
+                selectedModelId={selectedModelId}
+                selectedProviderId={selectedProviderId}
+                conversationId={activeConvId}
+                activeRunId={activeRunId}
+                latestRunId={lastEditRunId}
+                requestedTab={requestedCodeTab}
+                requestedToolsTab={requestedToolsTab}
+                tabNonce={codeTabNonce}
+                codeRefreshNonce={codeRefreshNonce}
+                onTabConsumed={handleRequestedCodeTabConsumed}
+                onSelectFile={(p) => {
+                  setActiveCodeFile(p);
+                  setAiHighlightRange(null);
+                }}
+                onRefreshTree={async () => {
+                  if (workspaceRoot) await refreshWorkspaceTree(client, workspaceRoot);
+                }}
+                onUndoComplete={async (result: UndoRunResult) => {
+                  const targetCid = activeConvIdRef.current;
+                  if (Array.isArray(result?.reverted) && result.reverted.length > 0) {
+                    setChangedFilesForConv(targetCid, (prev) => {
+                      const copy = { ...prev };
+                      for (const item of result.reverted) {
+                        const p = typeof item === 'string' ? item : item?.path;
+                        if (p) delete copy[p];
+                      }
+                      return copy;
+                    });
+                  }
+                  setCodeRefreshNonce((n) => n + 1);
+                  if (workspaceRoot) await refreshWorkspaceTree(client, workspaceRoot);
+                }}
+                onRulesMutated={() => setRulesRefreshNonce((n) => n + 1)}
+                onConflictsResolved={() => {
+                  setCodeRefreshNonce((n) => n + 1);
+                  if (workspaceRoot) void refreshWorkspaceTree(client, workspaceRoot);
+                }}
+                onPreviewUrlChange={setPreviewDefaultUrl}
+                onSendSnippetToChat={(snippetPrompt) => {
+                  setCurrentDraft(snippetPrompt);
+                  setView('chat');
+                  window.setTimeout(() => composerInputRef.current?.focus(), 20);
+                }}
+                onPickWorkspace={handlePickWorkspace}
+                onClose={() => setCodePanelOpen(false)}
+              />
+            </>
+          )}
+        </div>
+      </main>
+
+      {rightToolsOpen && (
+        <aside className="right-tools-sidebar" data-testid="right-tools-sidebar" aria-label="Workspace & Desktop Tools">
+          <div className="right-tools-header">
+            <span>Tools</span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Close Tools Sidebar"
+              onClick={() => setRightToolsOpen(false)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="right-tools-section-label">Workspace Tools</div>
+          <button
+            type="button"
+            className="nav-btn"
+            data-testid="command-palette-trigger-btn"
+            title="Open Command Palette (Ctrl+P)"
+            onClick={() => {
+              setCommandPaletteQuery('');
+              setCommandPaletteIdx(0);
+              setCommandPaletteOpen(true);
+              setRightToolsOpen(false);
+            }}
+          >
+            <Search size={14} />
+            <span style={{ flex: 1 }}>Commands</span>
+            <kbd className="kbd-hint">Ctrl+P</kbd>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${filmstripOpen ? 'active' : ''}`}
+            data-testid="toggle-filmstrip-btn"
+            aria-pressed={filmstripOpen}
+            title="Toggle live Action Filmstrip Replay"
+            onClick={() => {
+              setView('chat');
+              setFilmstripOpen((prev) => {
+                if (!prev) setRightToolsOpen(false);
+                return !prev;
+              });
+            }}
+          >
+            <Film size={14} />
+            <span style={{ flex: 1 }}>Filmstrip</span>
+            {mergedFilmstripCount > 0 && <span className="badge">{mergedFilmstripCount}</span>}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${checkpointsOpen ? 'active' : ''}`}
+            data-testid="checkpoints-drawer-toggle-btn"
+            aria-pressed={checkpointsOpen}
+            onClick={() =>
+              setCheckpointsOpen((v) => {
+                if (!v) setRightToolsOpen(false);
+                return !v;
+              })
+            }
+            title="Manage named workspace checkpoints"
+          >
+            <History size={14} />
+            <span>Checkpoints</span>
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${view === 'compare' ? 'active' : ''}`}
+            data-testid="right-tools-compare-btn"
+            onClick={() => {
+              setView('compare');
+              setRightToolsOpen(false);
+            }}
+            title="Open A/B Model Compare Arena"
+          >
+            <Scale size={14} />
+            <span>Compare Arena</span>
+          </button>
+
+          {workspaceRoot && (
+            <button
+              type="button"
+              className={`nav-btn ${isolateWorktreeByConv[activeConvId] ? 'active' : ''}`}
+              data-testid="worktree-isolate-toggle-btn"
+              aria-pressed={Boolean(isolateWorktreeByConv[activeConvId])}
+              onClick={() =>
+                setIsolateWorktreeByConv((prev) => ({
+                  ...prev,
+                  [activeConvId]: !prev[activeConvId],
+                }))
+              }
+              title="Isolate this conversation's edits in a separate git worktree branch"
+            >
+              <FolderGit2 size={14} />
+              <span>Isolate Worktree</span>
+            </button>
+          )}
+
+          {view === 'chat' && messages.length > 0 && (
+            <button
+              type="button"
+              className="nav-btn"
+              data-testid="save-workflow-skill-btn"
+              onClick={() => {
+                setSaveSkillModalOpen(true);
+                setRightToolsOpen(false);
+              }}
+              title="Save this workflow as a reusable SKILL.md"
+            >
+              <BookmarkPlus size={14} />
+              <span>Save Workflow as Skill</span>
+            </button>
+          )}
+
+          <div className="right-tools-section-label">Desktop &amp; Capture</div>
+          <button
+            type="button"
+            className={`nav-btn ${computerMode || botComputerState?.active ? 'active' : ''}`}
+            data-testid="topbar-computer-btn"
+            onClick={() => void handleToggleBotComputer()}
+            title="Enable real-desktop Computer Use (Blue glow & real OS cursor)"
+          >
+            <Monitor size={14} />
+            <span style={{ flex: 1 }}>Bot Computer</span>
+            {botComputerState?.active && <span className="bot-dot" />}
+          </button>
+
+          <button
+            type="button"
+            className={`nav-btn ${regionSnipOpen ? 'active' : ''}`}
+            data-testid="region-snip-btn"
+            onClick={() => {
+              setRegionSnipOpen(true);
+              setRightToolsOpen(false);
+            }}
+            title="Snip screen region and attach to prompt"
+          >
+            <Crop size={14} />
+            <span>Region Snip</span>
+          </button>
+        </aside>
+      )}
+
+      {windowSnapOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-label="Capture Open Desktop Window"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setWindowSnapOpen(false);
+          }}
+        >
+          <div className="modal-dialog" ref={windowSnapRef} data-testid="window-snap-picker" style={{ width: 'min(420px, 100%)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <strong style={{ fontSize: 13 }}>Capture Open Desktop Window</strong>
+              <button type="button" className="icon-btn" onClick={() => setWindowSnapOpen(false)} aria-label="Close">
+                <X size={14} />
+              </button>
+            </div>
+            <div style={{ display: 'grid', gap: 6, maxHeight: 320, overflowY: 'auto' }}>
+              <button
+                type="button"
+                className="nav-btn"
+                style={{ minHeight: 32, padding: '4px 8px', fontSize: 12.5 }}
+                data-testid="snap-full-screen-btn"
+                onClick={() => void handleCaptureWindowSnap()}
+              >
+                <Monitor size={13} />
+                <span>Full Desktop Screen</span>
+              </button>
+              {windowSnapLoading ? (
+                <div style={{ fontSize: 12, padding: '6px 8px', color: 'var(--text-muted)' }}>
+                  Scanning open windows...
+                </div>
+              ) : desktopWindows.length === 0 ? (
+                <div style={{ fontSize: 12, padding: '6px 8px', color: 'var(--text-muted)' }}>
+                  No open desktop windows reported
+                </div>
+              ) : (
+                desktopWindows.map((winItem) => (
+                  <button
+                    key={winItem.hwnd}
+                    type="button"
+                    className="nav-btn"
+                    style={{ minHeight: 32, padding: '4px 8px', fontSize: 12.5 }}
+                    data-testid={`snap-win-${winItem.hwnd}`}
+                    onClick={() => void handleCaptureWindowSnap(winItem)}
+                  >
+                    <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {winItem.title || winItem.process_name}
+                    </span>
+                    <span className="badge" style={{ fontSize: 10 }}>
+                      {winItem.process_name}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showProjectModal && client && (
+        <ProjectFolderModal
+          currentRoot={workspaceRoot}
+          recentWorkspaces={recentWorkspaces}
+          onSelectPath={applyWorkspacePath}
+          onClose={() => setShowProjectModal(false)}
+        />
+      )}
+
+      {saveSkillModalOpen && (
+        <SaveSkillModal
+          open={saveSkillModalOpen}
+          workspaceRoot={workspaceRoot}
+          conversationId={activeConvId}
+          runId={lastRunId || activeRunId || null}
+          defaultDescription={
+            messages.find((m) => m.role === 'user')?.content.slice(0, 120) ||
+            'Reusable Studio workflow skill'
+          }
+          defaultInstructions={(() => {
+            const toolNames = Array.from(
+              new Set(
+                runEvents
+                  .map((ev) =>
+                    String(
+                      (ev.payload as any)?.tool ||
+                        (ev.payload as any)?.tool_name ||
+                        (ev.payload as any)?.name ||
+                        '',
+                    ).trim(),
+                  )
+                  .filter(Boolean),
+              ),
+            );
+            const turns = messages
+              .slice(-8)
+              .map((m) => `### ${m.role === 'user' ? 'Goal' : 'Steps'}\n${m.content}`)
+              .join('\n\n');
+            return [
+              toolNames.length > 0 ? `Detected tools: ${toolNames.join(', ')}` : '',
+              turns || 'Follow the captured workspace steps cleanly and verify outputs.',
+            ]
+              .filter(Boolean)
+              .join('\n\n');
+          })()}
+          onClose={() => setSaveSkillModalOpen(false)}
+          onSave={handleSaveWorkflowAsSkill}
+        />
+      )}
+
+      {client && (
+        <RegionSnipOverlay
+          open={regionSnipOpen}
+          client={client}
+          onClose={() => setRegionSnipOpen(false)}
+          onCaptured={({ name, data_url }) => {
+            setCurrentAttachments(
+              (prev) => [
+                ...prev,
+                {
+                  name,
+                  size: Math.max(1024, Math.round((data_url.length || 1024) * 0.75)),
+                  kind: 'image',
+                  mime_type: 'image/png',
+                  content: data_url,
+                },
+              ],
+              activeConvIdRef.current,
+            );
+            setRunStatusText('Attached screen region snip');
+            composerInputRef.current?.focus();
+          }}
+        />
+      )}
+
+      {showGoogleAuthModal && client && (
+        <GoogleAuthModal
+          client={client}
+          status={googleAuthStatus}
+          onStatusChange={(next) => {
+            setGoogleAuthStatus(next);
+            void refreshCloudAccount(client);
+          }}
+          onClose={() => setShowGoogleAuthModal(false)}
+        />
+      )}
+
+      {showOnboarding && (
+        <div className="modal-backdrop" role="dialog" aria-label="Welcome">
+          <div className="modal-dialog" style={{ maxWidth: 460 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+              <img src="/brand/geforge-logo.png" alt="GeForge Agent" className="brand-logo" />
+              <h2 style={{ margin: 0 }}>Welcome to GeForge Agent</h2>
+            </div>
+            <p style={{ color: 'var(--text-muted)' }}>
+              Sign in with Google or configure your free provider keys in Models to unlock GeForge coding and 3D vision models.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 18, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="pill-btn primary"
+                onClick={() => {
+                  localStorage.setItem('gemini_bots_onboarding_dismissed', '1');
+                  setShowOnboarding(false);
+                  setShowGoogleAuthModal(true);
+                }}
+              >
+                Sign in with Google
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => {
+                  localStorage.setItem('gemini_bots_onboarding_dismissed', '1');
+                  setShowOnboarding(false);
+                }}
+              >
+                Skip for offline view
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteConv && (
+        <div className="modal-backdrop" role="dialog" aria-label="Delete Chat">
+          <div className="modal-dialog" style={{ maxWidth: 420 }}>
+            <h3 style={{ marginTop: 0 }}>Delete Chat</h3>
+            <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+              Permanently delete <strong>{confirmDeleteConv.title}</strong> and its message history? This cannot be undone.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+              <button type="button" className="pill-btn" onClick={() => setConfirmDeleteConv(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="pill-btn primary"
+                style={{ background: '#dc2626', borderColor: '#dc2626' }}
+                data-testid="confirm-delete-conv-btn"
+                onClick={() => void handleConfirmDeleteConversation()}
+              >
+                Delete Permanently
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showContextModal && contextBreakdown && (
+        <div className="modal-backdrop" role="dialog" aria-label="Context Window Breakdown">
+          <div className="modal-dialog">
+            <h3 style={{ marginTop: 0 }}>Context Window Breakdown</h3>
+            <p style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{contextBreakdown.note}</p>
+            <div className="num-tabular" style={{ display: 'grid', gap: 6, fontSize: 13 }}>
+              <div>System prompt: <strong>{contextBreakdown.system_prompt_tokens}</strong></div>
+              <div>Workspace rules (.geminibots/rules.md): <strong>{contextBreakdown.rules_tokens ?? 0}</strong></div>
+              <div>Conversation: <strong>{contextBreakdown.conversation_tokens}</strong></div>
+              <div>Skill metadata: <strong>{contextBreakdown.skill_metadata_tokens}</strong></div>
+              <div>Tool schemas: <strong>{contextBreakdown.tool_schema_tokens}</strong></div>
+              <div>Attachments: <strong>{contextBreakdown.attachment_tokens}</strong></div>
+              <div>Next request total: <strong>{contextBreakdown.next_request_total}</strong></div>
+              {contextBreakdown.remaining_tokens !== null && (
+                <div>Remaining budget: <strong>{contextBreakdown.remaining_tokens.toLocaleString()}</strong></div>
+              )}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+              <button
+                type="button"
+                className="pill-btn"
+                data-testid="modal-compact-context-btn"
+                disabled={trimBusy}
+                onClick={async () => {
+                  await handleContextTrim();
+                  setShowContextModal(false);
+                }}
+              >
+                {trimBusy ? 'Compacting...' : 'Compact Context'}
+              </button>
+              <button type="button" className="pill-btn primary" onClick={() => setShowContextModal(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {commandPaletteOpen && (
+        <div
+          className="modal-backdrop command-palette-backdrop"
+          role="dialog"
+          aria-label="Command Palette"
+          data-testid="global-command-palette"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCommandPaletteOpen(false);
+          }}
+        >
+          <div className="command-palette-dialog">
+            <div className="command-palette-header">
+              <Search size={16} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+              <input
+                ref={commandPaletteInputRef}
+                type="text"
+                className="command-palette-input"
+                data-testid="command-palette-input"
+                placeholder="Search modes (/council, /nightshift, /learn), bots, Gemini 4 models, Privacy, Live Preview..."
+                value={commandPaletteQuery}
+                onChange={(e) => {
+                  setCommandPaletteQuery(e.target.value);
+                  setCommandPaletteIdx(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setCommandPaletteOpen(false);
+                    return;
+                  }
+                  if (filteredCommandItems.length === 0) return;
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setCommandPaletteIdx((prev) => (prev + 1) % filteredCommandItems.length);
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setCommandPaletteIdx((prev) => (prev - 1 + filteredCommandItems.length) % filteredCommandItems.length);
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const picked = filteredCommandItems[commandPaletteIdx] || filteredCommandItems[0];
+                    if (picked) {
+                      setCommandPaletteOpen(false);
+                      picked.action();
+                    }
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="pill-btn"
+                style={{ minHeight: 26, padding: '0 8px', fontSize: 11.5 }}
+                onClick={() => setCommandPaletteOpen(false)}
+              >
+                Esc
+              </button>
+            </div>
+            <div className="command-palette-list" data-testid="command-palette-list">
+              {filteredCommandItems.length === 0 ? (
+                <div style={{ padding: 18, textAlign: 'center', fontSize: 13, color: 'var(--text-muted)' }}>
+                  No matching commands found.
+                </div>
+              ) : (
+                filteredCommandItems.map((item, idx) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`command-palette-item ${idx === commandPaletteIdx ? 'active' : ''}`}
+                    data-testid={`cmd-item-${item.id}`}
+                    onMouseEnter={() => setCommandPaletteIdx(idx)}
+                    onClick={() => {
+                      setCommandPaletteOpen(false);
+                      item.action();
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', minWidth: 0 }}>
+                      <span className="command-palette-label">{item.label}</span>
+                      <span className="command-palette-desc">{item.desc}</span>
+                    </div>
+                    <span className="badge" style={{ flexShrink: 0 }}>{item.group}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      </div>
+    </div>
+  );
+}

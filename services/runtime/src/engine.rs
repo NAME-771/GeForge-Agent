@@ -1,0 +1,11325 @@
+use crate::approvals::{
+    collect_file_hashes, compute_approval_hash, create_pending_approval_with_context,
+    evaluate_permission_matrix, is_action_denied, GateDecision, ToolActionClass,
+};
+use crate::browser::{run_isolated_browser_session, BrowserRunRequest, BrowserStepAction};
+use crate::browser_cdp;
+use crate::computer_use::BotDesktopManager;
+use crate::connectors;
+use crate::context::{
+    compact_conversation_for_run, compute_context_breakdown_with_rules, store_text_artifact,
+    CompactableTurn,
+};
+use crate::db::Database;
+use crate::extensions::{
+    ensure_starter_skills, find_mcp_record, load_mcp_records, load_skill_detail, scan_skills,
+    search_skills_ranked, McpManager, SkillMetadata,
+};
+use crate::free_apis::{call_public_api, search_free_apis};
+use crate::models::{
+    ApprovalRequestPayload, BotProfile, BrowserProfileSummary, ExecutionMode, PermissionProfile,
+    RunEvent, RunStatus, UserChoiceOption, UserChoiceRequestPayload,
+};
+use crate::orchestrator::{list_all_bots, resolve_bot_for_target, TaskScheduler, WorkerTaskSpec};
+use crate::providers::{
+    chat_completion_stream, chat_completion_stream_with_reasoning,
+    explain_images_with_vision_model, model_supports_vision, resolve_studio_model_route,
+    ChatMessagePayload, StreamDelta, ToolDefinition,
+};
+use crate::search::search_and_verify;
+use crate::security::{dunce_canonicalize, resolve_within_workspace, sha256_bytes, sha256_file};
+use crate::tools::{
+    apply_patch, build_folder_tree, check_pre_tool_hooks_in_workspace, delete_workspace_file,
+    git_inspect, glob_files, grep_text, is_git_push_command, prepare_block_edit,
+    prepare_line_range_edit, prepare_patch, read_file_range,
+    revert_patch_preserving_user_edits, run_terminal_command, verify_response_file_references,
+    TerminalRunSpec,
+};
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, oneshot, watch, Semaphore};
+
+pub(crate) fn normalize_origin_key(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_ascii_lowercase(), host, port))
+}
+
+pub(crate) fn collect_computer_step_safety_fields(
+    obj: &Value,
+    joined_action: &mut String,
+    joined_selector: &mut String,
+    joined_text: &mut String,
+) {
+    if let Some(a) = obj.get("action").and_then(|v| v.as_str()) {
+        if !joined_action.is_empty() {
+            joined_action.push(' ');
+        }
+        joined_action.push_str(a);
+    }
+    for key in ["selector", "from_selector", "to_selector", "window_title", "label"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            if !joined_selector.is_empty() {
+                joined_selector.push(' ');
+            }
+            joined_selector.push_str(s);
+        }
+    }
+    for key in ["text", "query", "value", "app"] {
+        if let Some(t) = obj.get(key).and_then(|v| v.as_str()) {
+            if !joined_text.is_empty() {
+                joined_text.push(' ');
+            }
+            joined_text.push_str(t);
+        }
+    }
+    for endpoint_key in ["from", "to"] {
+        if let Some(sub) = obj.get(endpoint_key).and_then(|v| v.as_object()) {
+            for key in ["selector", "window_title", "label"] {
+                if let Some(s) = sub.get(key).and_then(|v| v.as_str()) {
+                    if !joined_selector.is_empty() {
+                        joined_selector.push(' ');
+                    }
+                    joined_selector.push_str(s);
+                }
+            }
+            for key in ["text", "query", "value"] {
+                if let Some(t) = sub.get(key).and_then(|v| v.as_str()) {
+                    if !joined_text.is_empty() {
+                        joined_text.push(' ');
+                    }
+                    joined_text.push_str(t);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AttachmentInput {
+    pub name: String,
+    pub size: u64,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartRunRequest {
+    pub conversation_id: String,
+    pub workspace_root: Option<String>,
+    pub bot_id: String,
+    pub execution_mode: ExecutionMode,
+    pub permission_profile: PermissionProfile,
+    pub provider_id: String,
+    pub model_id: String,
+    pub user_prompt: String,
+    pub max_cost_usd: Option<f64>,
+    pub max_steps: Option<usize>,
+    pub scope_nonce: String,
+    pub explicit_external_grant: Option<bool>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub goal_mode: bool,
+    #[serde(default)]
+    pub boost_mode: bool,
+    #[serde(default)]
+    pub teamwork_mode: bool,
+    #[serde(default)]
+    pub swarm_mode: bool,
+    #[serde(default)]
+    pub browser_mode: bool,
+    #[serde(default)]
+    pub computer_mode: bool,
+    #[serde(default)]
+    pub council_mode: bool,
+    #[serde(default)]
+    pub nightshift_mode: bool,
+    #[serde(default)]
+    pub existing_user_msg_id: Option<String>,
+    #[serde(default)]
+    pub browser_profile_id: Option<String>,
+    #[serde(default)]
+    pub auto_verify: Option<bool>,
+    #[serde(default)]
+    pub queue_if_busy: Option<bool>,
+    #[serde(default)]
+    pub isolate_worktree: bool,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+}
+
+fn has_word_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len()
+            || !bytes[end].is_ascii_alphanumeric()
+            || haystack[end..].starts_with("ib")
+            || haystack[end..].starts_with("ing")
+            || haystack[end..].starts_with("ish");
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + token.len().max(1);
+    }
+    false
+}
+
+pub fn has_slash_cmd(prompt_or_lower: &str, cmd: &str) -> bool {
+    let cmd_lower = cmd.trim().to_ascii_lowercase();
+    if cmd_lower.is_empty() {
+        return false;
+    }
+    for raw_tok in prompt_or_lower.split_whitespace() {
+        let tok_lower = raw_tok.to_ascii_lowercase();
+        if tok_lower == cmd_lower {
+            return true;
+        }
+        if let Some(rest) = tok_lower.strip_prefix(&cmd_lower) {
+            if rest
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn extract_slash_learn_body(prompt: &str) -> Option<String> {
+    if !has_slash_cmd(prompt, "/learn") {
+        return None;
+    }
+    let mut offset = 0usize;
+    for chunk in prompt.split_inclusive(char::is_whitespace) {
+        let ws_leading = chunk.len() - chunk.trim_start().len();
+        let trimmed = chunk.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_learn = lower == "/learn"
+            || lower
+                .strip_prefix("/learn")
+                .and_then(|r| r.chars().next())
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/');
+        if is_learn {
+            let after_cmd = offset + ws_leading + "/learn".len();
+            let mut rest = prompt.get(after_cmd..).unwrap_or("").trim_start();
+            if let Some(stripped) = rest.strip_prefix(':') {
+                rest = stripped.trim_start();
+            }
+            return Some(rest.trim().to_string());
+        }
+        offset += chunk.len();
+    }
+    None
+}
+
+/// Detects clear OS/screen/app-control intent without false-triggering on general coding or Q&A prompts.
+fn format_step_thinking_fallback(
+    step_num: usize,
+    model_id: &str,
+    effort: &str,
+    tool_calls: &[crate::providers::ToolCallSpec],
+    content: &str,
+) -> String {
+    if !tool_calls.is_empty() {
+        let summary_items: Vec<String> = tool_calls
+            .iter()
+            .take(4)
+            .map(|tc| {
+                if tc.name == "computer_use" {
+                    let args: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("step");
+                    let detail = args
+                        .get("app")
+                        .or_else(|| args.get("url"))
+                        .or_else(|| args.get("window_title"))
+                        .or_else(|| args.get("selector"))
+                        .or_else(|| args.get("query"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| format!(": {}", s.chars().take(40).collect::<String>()))
+                        .unwrap_or_default();
+                    format!("computer_use({action}{detail})")
+                } else {
+                    tc.name.clone()
+                }
+            })
+            .collect();
+        let more = if tool_calls.len() > 4 {
+            format!(" (+{} more)", tool_calls.len() - 4)
+        } else {
+            String::new()
+        };
+        format!(
+            "[Step {step_num} · {model_id} · {effort}] Executing {}{more}",
+            summary_items.join(", ")
+        )
+    } else if !content.trim().is_empty() {
+        format!("[Step {step_num} · {model_id} · {effort}] Preparing verified response.")
+    } else {
+        String::new()
+    }
+}
+
+pub fn detect_computer_use_intent(prompt: &str, explicit_computer_mode: bool) -> bool {
+    if explicit_computer_mode {
+        return true;
+    }
+    let trimmed = prompt.trim_start().to_lowercase();
+    if has_slash_cmd(&trimmed, "/computer") {
+        return true;
+    }
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let explicit_phrases = [
+        "computer use",
+        "use computer",
+        "take a screenshot",
+        "take screenshot",
+        "capture screen",
+        "capture my screen",
+        "what is on my screen",
+        "what's on my screen",
+        "whats on my screen",
+        "look at my screen",
+        "see my screen",
+        "ekranimda nima",
+        "ekranimga qara",
+        "ekranimni ko'r",
+        "ekranimni kor",
+        "ekranni ko'r",
+        "ekranni kor",
+        "ekranga qara",
+        "ekran rasmi",
+        "screenshot ol",
+        "skrinshot",
+        "сделай скриншот",
+        "что на экране",
+        "посмотри на экран",
+        "click button on screen",
+        "click on screen",
+    ];
+    if explicit_phrases.iter().any(|p| trimmed.contains(p)) {
+        return true;
+    }
+
+    // Avoid triggering computer-use for React/CSS/code-writing prompts that happen to mention "calculator" or "cursor"
+    let looks_like_coding_request = [
+        "react", "css", "html", "tailwind", "javascript", "typescript", "python", "rust",
+        "component", "komponent", "function", "funksiya", "shader", "stylesheet", "api",
+    ]
+    .iter()
+    .any(|c| trimmed.contains(c));
+    if looks_like_coding_request {
+        return false;
+    }
+
+    let launch_verbs = [
+        "open ", "launch ", "start ", "run ", "ochib", "ishga tushir", "yurgiz",
+        "запусти", "открой",
+    ];
+    let os_app_targets = [
+        "roblox", "roblox studio", "roblox player", "notepad", "calculator", "kalkulyator",
+        "mspaint", "paint", "chrome", "edge", "msedge", "browser", "brauzer", "telegram",
+        "discord", "spotify", "steam", "explorer", "file explorer", "vscode", "vs code",
+        "visual studio code", "terminal", "powershell",
+    ];
+    let has_launch_verb = launch_verbs.iter().any(|v| trimmed.contains(v))
+        || has_word_token(&trimmed, "och");
+    let has_app_target = os_app_targets.iter().any(|a| trimmed.contains(a));
+    if has_launch_verb && has_app_target {
+        return true;
+    }
+
+    let ui_click_verbs = ["click ", "double click", "right click", "нажми", "кликни"];
+    let ui_screen_targets = ["on screen", "ekrandagi", "tugma", "oyna", "на экране", "desktop"];
+    if (ui_click_verbs.iter().any(|v| trimmed.contains(v)) || has_word_token(&trimmed, "bos"))
+        && ui_screen_targets.iter().any(|t| trimmed.contains(t))
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Captures a pre-edit snapshot of a workspace file into `artifacts` so Time Machine rewind can restore or delete it.
+pub fn record_pre_edit_snapshot(
+    db: &Database,
+    run_id: Option<&str>,
+    conversation_id: Option<&str>,
+    message_id: Option<&str>,
+    workspace_root: &Path,
+    requested_path: &str,
+) -> Result<String> {
+    let abs = resolve_within_workspace(workspace_root, requested_path)?;
+    let can_root = dunce_canonicalize(workspace_root)?;
+    let rel = abs
+        .strip_prefix(&can_root)
+        .unwrap_or(&abs)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let existed = abs.exists() && abs.is_file();
+    let content = if existed {
+        let bytes = std::fs::read(&abs).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        String::new()
+    };
+
+    let (resolved_conv, resolved_msg) = {
+        let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        let conv = if let Some(c) = conversation_id {
+            Some(c.to_string())
+        } else if let Some(rid) = run_id {
+            conn.query_row("SELECT conversation_id FROM runs WHERE id = ?1", params![rid], |r| r.get::<_, String>(0))
+                .ok()
+        } else {
+            None
+        };
+        let msg = if let Some(m) = message_id {
+            Some(m.to_string())
+        } else if let Some(ref cid) = conv {
+            conn.query_row(
+                "SELECT id FROM messages WHERE conversation_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![cid],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        } else {
+            None
+        };
+        (conv, msg)
+    };
+
+    let payload = json!({
+        "workspace_root": can_root.to_string_lossy().to_string(),
+        "relative_path": rel,
+        "existed": existed,
+        "content": content,
+        "conversation_id": resolved_conv,
+        "message_id": resolved_msg,
+        "run_id": run_id,
+    })
+    .to_string();
+
+    let id = format!("snap_{}", uuid::Uuid::new_v4().simple());
+    let sha = sha256_bytes(payload.as_bytes());
+    let now = Utc::now().to_rfc3339();
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "INSERT INTO artifacts(id, run_id, conversation_id, message_id, kind, title, mime_type, file_path, content_text, sha256, size_bytes, created_at)
+         VALUES (?1,?2,?3,?4,'pre_edit_snapshot',?5,'application/json',?6,?7,?8,?9,?10)",
+        params![
+            id,
+            run_id,
+            resolved_conv,
+            resolved_msg,
+            format!("Pre-edit snapshot: {rel}"),
+            rel,
+            payload,
+            sha,
+            payload.len() as i64,
+            now
+        ],
+    )?;
+    Ok(id)
+}
+
+/// Captures a post-edit snapshot artifact so `/diffs` and `/undo` accurately resolve `edit_file_block`/`edit_file_lines`
+/// even when `args_json` omits `new_content` or disk is subsequently edited by the user.
+pub fn record_post_edit_snapshot(
+    db: &Database,
+    run_id: Option<&str>,
+    tool_call_id: Option<&str>,
+    workspace_root: &Path,
+    relative_path: &str,
+    content: &str,
+) -> Result<String> {
+    let can_root = dunce_canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let rel = relative_path.replace('\\', "/").trim_start_matches("./").to_string();
+    let payload = json!({
+        "workspace_root": can_root.to_string_lossy().to_string(),
+        "relative_path": rel,
+        "tool_call_id": tool_call_id,
+        "run_id": run_id,
+        "content": content,
+        "sha256": sha256_bytes(content.as_bytes()),
+    })
+    .to_string();
+    let id = format!("postsnap_{}", uuid::Uuid::new_v4().simple());
+    let sha = sha256_bytes(payload.as_bytes());
+    let now = Utc::now().to_rfc3339();
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "INSERT INTO artifacts(id, run_id, kind, title, mime_type, file_path, content_text, sha256, size_bytes, created_at)
+         VALUES (?1,?2,'post_edit_snapshot',?3,'application/json',?4,?5,?6,?7,?8)",
+        params![
+            id,
+            run_id,
+            format!("Post-edit snapshot: {rel}"),
+            rel,
+            payload,
+            sha,
+            payload.len() as i64,
+            now
+        ],
+    )?;
+    Ok(id)
+}
+
+pub fn workspace_rules_candidates(ws: &Path) -> (PathBuf, PathBuf) {
+    (
+        ws.join(".geminibots").join("rules.md"),
+        ws.join(".gemini-bots").join("rules.md"),
+    )
+}
+
+pub fn load_workspace_rules_markdown(workspace_root: Option<&str>) -> Option<(String, String)> {
+    let ws_raw = workspace_root.map(str::trim).filter(|s| !s.is_empty())?;
+    let ws = Path::new(ws_raw);
+    let (primary, fallback) = workspace_rules_candidates(ws);
+    let chosen = if primary.is_file() {
+        primary
+    } else if fallback.is_file() {
+        fallback
+    } else {
+        return None;
+    };
+    let raw = std::fs::read_to_string(&chosen).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = chosen
+        .strip_prefix(ws)
+        .unwrap_or(&chosen)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Some((rel, trimmed.chars().take(24_000).collect()))
+}
+
+pub fn load_workspace_system_prompt(db: &Database, workspace_root: Option<&str>) -> String {
+    let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let clean_ws = if ws.len() > 3 {
+        ws.trim_end_matches(['\\', '/'])
+    } else {
+        ws
+    };
+    let mut scope_candidates = vec![format!("workspace:{clean_ws}")];
+    if clean_ws != ws {
+        scope_candidates.push(format!("workspace:{ws}"));
+    }
+    if let Ok(can) = dunce_canonicalize(Path::new(clean_ws)) {
+        let can_scope = format!("workspace:{}", can.to_string_lossy());
+        if !scope_candidates.contains(&can_scope) {
+            scope_candidates.push(can_scope);
+        }
+    }
+    let Ok(conn) = db.conn.lock() else {
+        return String::new();
+    };
+    for scope in scope_candidates {
+        if let Ok(val) = conn.query_row(
+            "SELECT value FROM settings WHERE LOWER(scope) = LOWER(?1) AND key = 'system_prompt' LIMIT 1",
+            params![scope],
+            |r| r.get::<_, String>(0),
+        ) {
+            if !val.trim().is_empty() {
+                return val;
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn normalize_memory_scope(scope: &str) -> String {
+    let trimmed = scope.trim();
+    if trimmed.eq_ignore_ascii_case("global") || trimmed.is_empty() {
+        return "global".to_string();
+    }
+    if let Some(raw_ws) = trimmed.strip_prefix("workspace:") {
+        let ws = raw_ws.trim();
+        let cleaned = if ws.len() > 3 {
+            ws.trim_end_matches(['\\', '/'])
+        } else {
+            ws
+        };
+        if let Ok(can) = dunce_canonicalize(Path::new(cleaned)) {
+            return format!("workspace:{}", can.to_string_lossy());
+        }
+        return format!("workspace:{cleaned}");
+    }
+    trimmed.to_string()
+}
+
+pub fn load_memory_brain_sections(db: &Database, workspace_root: Option<&str>) -> Vec<String> {
+    let mut sections = Vec::new();
+    let Ok(conn) = db.conn.lock() else {
+        return sections;
+    };
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT COALESCE(NULLIF(title, ''), key), value FROM project_memory WHERE scope = 'global' ORDER BY updated_at DESC LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            let items: Vec<(String, String)> = rows.filter_map(|x| x.ok()).collect();
+            if !items.is_empty() {
+                let mut block = String::from("Persistent Global Memory & Learned Rules (always follow these unless contradicted by the user):");
+                for (k, v) in items {
+                    block.push_str(&format!("\n- [{k}]: {v}"));
+                }
+                sections.push(block);
+            }
+        }
+    }
+
+    if let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_ws = if ws.len() > 3 { ws.trim_end_matches(['\\', '/']) } else { ws };
+        let mut scope_candidates = vec![format!("workspace:{clean_ws}")];
+        if clean_ws != ws {
+            scope_candidates.push(format!("workspace:{ws}"));
+        }
+        if let Ok(can) = dunce_canonicalize(Path::new(clean_ws)) {
+            let can_scope = format!("workspace:{}", can.to_string_lossy());
+            if !scope_candidates.contains(&can_scope) {
+                scope_candidates.push(can_scope);
+            }
+        }
+        let mut seen_keys = HashSet::new();
+        let mut ws_items: Vec<(String, String)> = Vec::new();
+        for scope in scope_candidates {
+            let sql = if cfg!(windows) {
+                "SELECT COALESCE(NULLIF(title, ''), key), value FROM project_memory WHERE LOWER(scope) = LOWER(?1) ORDER BY updated_at DESC LIMIT 20"
+            } else {
+                "SELECT COALESCE(NULLIF(title, ''), key), value FROM project_memory WHERE scope = ?1 ORDER BY updated_at DESC LIMIT 20"
+            };
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map(params![scope], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (k, v) in rows.filter_map(|x| x.ok()) {
+                        if seen_keys.insert(k.clone()) && ws_items.len() < 20 {
+                            ws_items.push((k, v));
+                        }
+                    }
+                }
+            }
+        }
+        if !ws_items.is_empty() {
+            let mut block = format!(
+                "Workspace Memory & Learned Rules ({ws}):"
+            );
+            for (k, v) in ws_items {
+                block.push_str(&format!("\n- [{k}]: {v}"));
+            }
+            sections.push(block);
+        }
+    }
+
+    sections
+}
+
+pub fn save_learn_rule_with_title(
+    db: &Database,
+    scope: &str,
+    title: Option<&str>,
+    rule_text: &str,
+) -> Result<(String, String)> {
+    let trimmed = rule_text.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Memory rule text cannot be empty"));
+    }
+    let norm_scope = normalize_memory_scope(scope);
+    let clean_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let snippet: String = trimmed.lines().next().unwrap_or(trimmed).chars().take(52).collect();
+            snippet.trim().to_string()
+        });
+    let key_source = format!("{clean_title}::{trimmed}");
+    let slug: String = clean_title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect::<String>()
+        .split('_')
+        .filter(|s| !s.is_empty())
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("_");
+    let hash_hex = sha256_bytes(key_source.as_bytes());
+    let short_hash = &hash_hex[..8.min(hash_hex.len())];
+    let key = if slug.is_empty() {
+        format!("rule_{short_hash}")
+    } else {
+        format!("rule_{}_{short_hash}", slug.chars().take(32).collect::<String>())
+    };
+    let mem_id = format!("mem_{}", uuid::Uuid::new_v4().simple());
+    let now = Utc::now().to_rfc3339();
+    let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+    conn.execute(
+        "INSERT INTO project_memory(id, scope, key, title, value, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?6)
+         ON CONFLICT(scope, key) DO UPDATE SET title=excluded.title, value=excluded.value, updated_at=excluded.updated_at, id=COALESCE(project_memory.id, excluded.id), created_at=COALESCE(project_memory.created_at, excluded.created_at)",
+        params![mem_id, norm_scope, key, clean_title, trimmed, now],
+    )?;
+    let stored_id: String = conn
+        .query_row(
+            "SELECT id FROM project_memory WHERE scope=?1 AND key=?2 LIMIT 1",
+            params![norm_scope, key],
+            |r| r.get(0),
+        )
+        .unwrap_or(mem_id);
+    Ok((stored_id, key))
+}
+
+pub fn save_learn_rule(db: &Database, scope: &str, rule_text: &str) -> Result<(String, String)> {
+    save_learn_rule_with_title(db, scope, None, rule_text)
+}
+
+pub fn build_attachments_meta(attachments: &[AttachmentInput]) -> Vec<Value> {
+    attachments
+        .iter()
+        .map(|a| {
+            let is_img = a.kind.as_deref() == Some("image")
+                || a.mime_type.as_deref().is_some_and(|m| m.starts_with("image/"))
+                || a.content.starts_with("data:image/");
+            let mut obj = json!({
+                "name": a.name,
+                "size": a.size,
+                "kind": if is_img { "image" } else { "file" },
+                "mime_type": a.mime_type,
+            });
+            if is_img && a.content.starts_with("data:image/") && a.content.len() <= 500_000 {
+                obj["preview_url"] = json!(a.content);
+            }
+            obj
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunTelemetry {
+    pub citations: Vec<Value>,
+    pub citation_urls: HashSet<String>,
+    pub worker_reports: Vec<Value>,
+    pub loaded_skills: Vec<String>,
+    pub loaded_skills_bytes: usize,
+    pub saw_computer_use: bool,
+    pub provider_id: String,
+    pub model_id: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub workspace_root: PathBuf,
+    pub delegated_bot_counts: HashMap<String, usize>,
+    pub delegated_reports_by_key: HashMap<String, Value>,
+    pub changed_files: Vec<String>,
+    pub last_test: Option<String>,
+    pub action_frame_count: usize,
+    pub browser_profile_id: Option<String>,
+    pub auto_verify: bool,
+    pub saw_post_edit_verify: bool,
+    pub saw_verify_ui_after_edit: bool,
+}
+
+pub struct ApprovalWaiter {
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub tx: oneshot::Sender<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserChoiceResolution {
+    pub selected_ids: Vec<String>,
+    pub custom_text: Option<String>,
+}
+
+pub struct ChoiceWaiter {
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub payload: UserChoiceRequestPayload,
+    pub tx: oneshot::Sender<Option<UserChoiceResolution>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedRunItem {
+    pub run_id: String,
+    pub req: StartRunRequest,
+    pub queued_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceErrorEntry {
+    pub source: String,
+    pub command: String,
+    pub message: String,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListeningPortInfo {
+    pub port: u16,
+    pub pid: u32,
+    pub local_address: String,
+    pub process_name: String,
+    pub is_preview: bool,
+}
+
+pub fn parse_netstat_listening_ports(output: &str, pid_names: &HashMap<u32, String>) -> Vec<ListeningPortInfo> {
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let proto = cols[0];
+        if !proto.eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        let local_addr = cols[1];
+        let state = cols[3];
+        if !state.eq_ignore_ascii_case("LISTENING") {
+            continue;
+        }
+        let Ok(pid) = cols[4].parse::<u32>() else {
+            continue;
+        };
+        let port_str = local_addr.rsplit(':').next().unwrap_or("");
+        let Ok(port) = port_str.parse::<u16>() else {
+            continue;
+        };
+        if !seen.insert((port, pid)) {
+            continue;
+        }
+        let pname = pid_names
+            .get(&pid)
+            .cloned()
+            .unwrap_or_else(|| format!("pid:{pid}"));
+        items.push(ListeningPortInfo {
+            port,
+            pid,
+            local_address: local_addr.to_string(),
+            process_name: pname,
+            is_preview: false,
+        });
+    }
+    items.sort_by_key(|x| (x.port, x.pid));
+    items
+}
+
+pub fn is_safe_pid_to_kill(pid: u32, runtime_pid: u32, process_name: &str) -> Result<(), String> {
+    if pid <= 4 {
+        return Err(format!("Refusing to kill protected OS PID {pid}"));
+    }
+    if pid == runtime_pid {
+        return Err(format!("Refusing to kill active Gemini Bots runtime PID {pid}"));
+    }
+    let lower = process_name.trim().to_ascii_lowercase();
+    let blocked = [
+        "system",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "explorer.exe",
+    ];
+    if blocked.iter().any(|b| lower == *b) {
+        return Err(format!("Refusing to kill critical Windows system process '{process_name}'"));
+    }
+    Ok(())
+}
+
+pub fn list_listening_ports_os(preview_pids: &HashSet<u32>) -> Vec<ListeningPortInfo> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut pid_names: HashMap<u32, String> = HashMap::new();
+    if let Ok(tl) = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .output()
+    {
+        let txt = String::from_utf8_lossy(&tl.stdout);
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('"') {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split("\",\"").collect();
+            if parts.len() >= 2 {
+                let name = parts[0].trim_start_matches('"').trim();
+                let pid_raw = parts[1].trim_matches('"').trim();
+                if let Ok(pid) = pid_raw.parse::<u32>() {
+                    pid_names.insert(pid, name.to_string());
+                }
+            }
+        }
+    }
+    let Ok(ns) = std::process::Command::new("netstat")
+        .args(["-ano", "-p", "tcp"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let ns_txt = String::from_utf8_lossy(&ns.stdout);
+    let mut list = parse_netstat_listening_ports(&ns_txt, &pid_names);
+    for item in &mut list {
+        if preview_pids.contains(&item.pid) {
+            item.is_preview = true;
+        }
+    }
+    list
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrashRecoveryItem {
+    pub run_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub state: String,
+    pub message: String,
+}
+
+pub struct RunManager {
+    pub db: Arc<Database>,
+    pub event_bus: broadcast::Sender<RunEvent>,
+    pub cancel_flags: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    pub approval_waiters: Arc<Mutex<HashMap<String, ApprovalWaiter>>>,
+    pub handover_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pub choice_waiters: Arc<Mutex<HashMap<String, ChoiceWaiter>>>,
+    pub live_policies: Arc<Mutex<HashMap<String, (ExecutionMode, PermissionProfile)>>>,
+    pub run_telemetry: Arc<Mutex<HashMap<String, RunTelemetry>>>,
+    pub run_semaphore: Arc<Semaphore>,
+    pub active_conv_runs: Arc<Mutex<HashMap<String, String>>>,
+    pub queue_state: Arc<Mutex<HashMap<String, VecDeque<QueuedRunItem>>>>,
+    pub scope_nonces: Arc<Mutex<HashMap<String, String>>>,
+    pub workspace_errors: Arc<Mutex<HashMap<String, VecDeque<WorkspaceErrorEntry>>>>,
+    pub browser_cdp: Arc<browser_cdp::BrowserCdpManager>,
+    pub mcp: Arc<McpManager>,
+    pub preview: Arc<tokio::sync::Mutex<crate::devtools::PreviewManager>>,
+    pub runtime_dir: PathBuf,
+    pub global_skills_dir: PathBuf,
+    pub desktop: Arc<BotDesktopManager>,
+    pub shutdown_notify: Arc<tokio::sync::Notify>,
+}
+
+impl RunManager {
+    pub fn new(db: Arc<Database>) -> Self {
+        let runtime_dir = std::env::var("GEMINI_BOTS_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let global_skills_dir = std::env::temp_dir().join("geminibots-skills");
+        Self::with_dirs(db, runtime_dir, global_skills_dir)
+    }
+
+    pub fn with_dirs(db: Arc<Database>, runtime_dir: PathBuf, global_skills_dir: PathBuf) -> Self {
+        ensure_starter_skills(&global_skills_dir);
+        let (tx, _) = broadcast::channel(4096);
+        let desktop = Arc::new(BotDesktopManager::new(runtime_dir.clone()));
+        Self {
+            db,
+            event_bus: tx,
+            cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            approval_waiters: Arc::new(Mutex::new(HashMap::new())),
+            handover_waiters: Arc::new(Mutex::new(HashMap::new())),
+            choice_waiters: Arc::new(Mutex::new(HashMap::new())),
+            live_policies: Arc::new(Mutex::new(HashMap::new())),
+            run_telemetry: Arc::new(Mutex::new(HashMap::new())),
+            run_semaphore: Arc::new(Semaphore::new(4)),
+            active_conv_runs: Arc::new(Mutex::new(HashMap::new())),
+            queue_state: Arc::new(Mutex::new(HashMap::new())),
+            scope_nonces: Arc::new(Mutex::new(HashMap::new())),
+            workspace_errors: Arc::new(Mutex::new(HashMap::new())),
+            browser_cdp: Arc::new(browser_cdp::BrowserCdpManager::new()),
+            mcp: Arc::new(McpManager::new()),
+            preview: Arc::new(tokio::sync::Mutex::new(crate::devtools::PreviewManager::default())),
+            runtime_dir,
+            global_skills_dir,
+            desktop,
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn scope_nonce_for_conv(&self, conv_id: &str, fallback: &str) -> String {
+        let mut map = self.scope_nonces.lock().unwrap();
+        map.entry(conv_id.to_string())
+            .or_insert_with(|| fallback.to_string())
+            .clone()
+    }
+
+    pub fn rotate_conv_scope_nonce(&self, conv_id: &str) -> String {
+        let next = uuid::Uuid::new_v4().simple().to_string();
+        if let Ok(mut map) = self.scope_nonces.lock() {
+            map.insert(conv_id.to_string(), next.clone());
+        }
+        next
+    }
+
+    pub fn try_claim_or_enqueue(
+        &self,
+        conv_id: &str,
+        run_id: &str,
+        req: StartRunRequest,
+    ) -> Option<usize> {
+        self.try_claim_or_enqueue_with_policy(conv_id, run_id, req, true).0
+    }
+
+    /// Claims the conversation slot if idle; otherwise either queues FIFO (`queue_if_busy = true`)
+    /// or bypasses queueing (`queue_if_busy = false`) returning `(None, false)` so caller does not release the owner's slot.
+    pub fn try_claim_or_enqueue_with_policy(
+        &self,
+        conv_id: &str,
+        run_id: &str,
+        req: StartRunRequest,
+        queue_if_busy: bool,
+    ) -> (Option<usize>, bool) {
+        let mut active = self.active_conv_runs.lock().unwrap();
+        if active.contains_key(conv_id) {
+            if !queue_if_busy {
+                return (None, false);
+            }
+            let mut qmap = self.queue_state.lock().unwrap();
+            let q = qmap.entry(conv_id.to_string()).or_default();
+            q.push_back(QueuedRunItem {
+                run_id: run_id.to_string(),
+                req,
+                queued_at: Utc::now().to_rfc3339(),
+            });
+            return (Some(q.len()), false);
+        }
+        active.insert(conv_id.to_string(), run_id.to_string());
+        (None, true)
+    }
+
+    pub fn pop_next_queued(&self, conv_id: &str, finished_run_id: &str) -> Option<QueuedRunItem> {
+        let mut active = self.active_conv_runs.lock().unwrap();
+        let was_owner = active.get(conv_id).map(|s| s.as_str()) == Some(finished_run_id);
+        if was_owner {
+            active.remove(conv_id);
+        } else if active.contains_key(conv_id) {
+            return None;
+        }
+        let mut qmap = self.queue_state.lock().unwrap();
+        if let Some(q) = qmap.get_mut(conv_id) {
+            if let Some(next) = q.pop_front() {
+                active.insert(conv_id.to_string(), next.run_id.clone());
+                if q.is_empty() {
+                    qmap.remove(conv_id);
+                }
+                return Some(next);
+            }
+            qmap.remove(conv_id);
+        }
+        None
+    }
+
+    pub fn list_queued_runs(&self, conv_id_filter: Option<&str>) -> Vec<Value> {
+        let mut out = Vec::new();
+        if let Ok(qmap) = self.queue_state.lock() {
+            for (cid, q) in qmap.iter() {
+                if conv_id_filter.is_some_and(|f| f != cid) {
+                    continue;
+                }
+                for (idx, item) in q.iter().enumerate() {
+                    out.push(json!({
+                        "run_id": item.run_id,
+                        "conversation_id": cid,
+                        "bot_id": item.req.bot_id,
+                        "goal": item.req.user_prompt,
+                        "position": idx + 1,
+                        "queued_at": item.queued_at,
+                        "status": "queued",
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn cancel_queued_run(&self, run_id: &str) -> Result<bool> {
+        let mut removed = false;
+        if let Ok(mut qmap) = self.queue_state.lock() {
+            let keys: Vec<String> = qmap.keys().cloned().collect();
+            for cid in keys {
+                if let Some(q) = qmap.get_mut(&cid) {
+                    let before = q.len();
+                    q.retain(|item| item.run_id != run_id);
+                    if q.len() != before {
+                        removed = true;
+                    }
+                    if q.is_empty() {
+                        qmap.remove(&cid);
+                    }
+                }
+            }
+        }
+        if removed {
+            let now = Utc::now().to_rfc3339();
+            if let Ok(conn) = self.db.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE runs SET status = 'canceled', ended_at = ?2 WHERE id = ?1 AND status = 'queued'",
+                    params![run_id, now],
+                );
+            }
+            let _ = self.emit_event(
+                run_id,
+                "run_canceled",
+                Some("Gemini"),
+                None,
+                "Queued run removed from queue",
+                None,
+                json!({ "queued": true }),
+            );
+        }
+        Ok(removed)
+    }
+
+    pub fn resolve_handover(&self, run_id: &str, note: Option<&str>) -> Result<bool> {
+        let tx = {
+            let mut map = self.handover_waiters.lock().map_err(|_| anyhow!("Handover lock"))?;
+            map.remove(run_id)
+        };
+        let found = tx.is_some();
+        self.browser_cdp.set_handover_state(false, None);
+        if let Ok(conn) = self.db.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'waiting_handover'",
+                params![run_id],
+            );
+        }
+        if let Some(sender) = tx {
+            let _ = sender.send(true);
+        }
+        let _ = self.emit_event(
+            run_id,
+            "browser_handover_resumed",
+            Some("Gemini"),
+            None,
+            note.unwrap_or("User completed browser login/verification; resuming run"),
+            None,
+            json!({ "note": note }),
+        );
+        Ok(found)
+    }
+
+    fn workspace_error_key(workspace_root: Option<&str>) -> String {
+        let Some(ws) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "global".to_string();
+        };
+        dunce_canonicalize(Path::new(ws))
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|_| ws.to_ascii_lowercase())
+    }
+
+    pub fn record_workspace_error(
+        &self,
+        workspace_root: Option<&str>,
+        source: &str,
+        command: &str,
+        message: &str,
+    ) {
+        let key = Self::workspace_error_key(workspace_root);
+        if let Ok(mut map) = self.workspace_errors.lock() {
+            let q = map.entry(key).or_default();
+            q.push_back(WorkspaceErrorEntry {
+                source: source.to_string(),
+                command: command.chars().take(200).collect(),
+                message: message.chars().take(1200).collect(),
+                timestamp: Utc::now().to_rfc3339(),
+            });
+            while q.len() > 50 {
+                q.pop_front();
+            }
+        }
+    }
+
+    pub fn get_workspace_errors(&self, workspace_root: Option<&str>) -> Vec<WorkspaceErrorEntry> {
+        let key = Self::workspace_error_key(workspace_root);
+        self.workspace_errors
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).map(|q| q.iter().cloned().collect()))
+            .unwrap_or_default()
+    }
+
+    pub fn record_action_frame(
+        &self,
+        run_id: &str,
+        bot_name: &str,
+        url: Option<&str>,
+        label: &str,
+        x: Option<i32>,
+        y: Option<i32>,
+        png_bytes: &[u8],
+    ) -> Option<String> {
+        if png_bytes.is_empty() {
+            return None;
+        }
+        let frame_idx = {
+            let mut tm = self.run_telemetry.lock().ok()?;
+            let t = tm.entry(run_id.to_string()).or_default();
+            if t.action_frame_count >= 40 {
+                return None;
+            }
+            t.action_frame_count += 1;
+            t.action_frame_count
+        };
+        let base_dir = self
+            .db
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::env::temp_dir().join("geminibots-data"));
+        let frames_dir = base_dir.join("artifacts").join(run_id);
+        let _ = std::fs::create_dir_all(&frames_dir);
+        let file_path = frames_dir.join(format!("frame_{frame_idx:03}.png"));
+        if std::fs::write(&file_path, png_bytes).is_err() {
+            return None;
+        }
+        let art_id = format!("art_{}", uuid::Uuid::new_v4().simple());
+        let now = Utc::now().to_rfc3339();
+        let sha = sha256_bytes(png_bytes);
+        if let Ok(conn) = self.db.conn.lock() {
+            let _ = conn.execute(
+                "INSERT INTO artifacts(id,run_id,kind,title,mime_type,file_path,content_text,sha256,size_bytes,created_at) VALUES (?1,?2,'action_frame',?3,'image/png',?4,NULL,?5,?6,?7)",
+                params![
+                    art_id,
+                    run_id,
+                    label,
+                    file_path.to_string_lossy().to_string(),
+                    sha,
+                    png_bytes.len() as i64,
+                    now
+                ],
+            );
+        }
+        let raw_url = format!("/api/artifacts/{art_id}/raw");
+        let _ = self.emit_event(
+            run_id,
+            "action_frame",
+            Some(bot_name),
+            None,
+            label,
+            Some(&art_id),
+            json!({
+                "artifact_id": art_id,
+                "url": raw_url,
+                "page_url": url,
+                "label": label,
+                "x": x,
+                "y": y,
+                "timestamp": now,
+            }),
+        );
+        Some(art_id)
+    }
+
+    pub fn resolve_prompt_context_tags(
+        &self,
+        workspace_root: Option<&Path>,
+        user_prompt: &str,
+        bot_slugs_or_names: &HashSet<String>,
+    ) -> String {
+        let mut sections = Vec::new();
+        let ws_str = workspace_root.map(|p| p.to_string_lossy().to_string());
+        let has_tag = |tag: &str| {
+            user_prompt
+                .split_whitespace()
+                .any(|w| w.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | ')' | ']')).eq_ignore_ascii_case(tag))
+        };
+
+        if has_tag("@errors") {
+            let errs = self.get_workspace_errors(ws_str.as_deref());
+            if errs.is_empty() {
+                sections.push("[Context @errors]: No recent terminal/runtime/browser errors recorded.".into());
+            } else {
+                let tail: Vec<String> = errs
+                    .iter()
+                    .rev()
+                    .take(10)
+                    .map(|e| format!("- [{}] {}: {}", e.source, e.command, e.message))
+                    .collect();
+                sections.push(format!("[Context @errors (latest {})]:\n{}", tail.len(), tail.join("\n")));
+            }
+        }
+
+        if has_tag("@git") {
+            if let Some(ws) = workspace_root {
+                let status_out = std::process::Command::new("git")
+                    .args(["status", "--short"])
+                    .current_dir(ws)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                let diff_stat = std::process::Command::new("git")
+                    .args(["diff", "--stat"])
+                    .current_dir(ws)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                let branch = std::process::Command::new("git")
+                    .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                    .current_dir(ws)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_else(|_| "unknown".into());
+                sections.push(format!(
+                    "[Context @git (branch: {branch})]:\nStatus:\n{}\nDiff stat:\n{}",
+                    if status_out.is_empty() { "(clean)" } else { &status_out },
+                    if diff_stat.is_empty() { "(no unstaged diff)" } else { &diff_stat }
+                ));
+            } else {
+                sections.push("[Context @git]: No workspace selected.".into());
+            }
+        }
+
+        if has_tag("@port") {
+            let ports = list_listening_ports_os(&HashSet::new());
+            if ports.is_empty() {
+                sections.push("[Context @port]: No listening TCP ports discovered.".into());
+            } else {
+                let lines: Vec<String> = ports
+                    .iter()
+                    .take(25)
+                    .map(|p| format!("- :{} ({}) pid={} [{}]", p.port, p.local_address, p.pid, p.process_name))
+                    .collect();
+                sections.push(format!("[Context @port]:\n{}", lines.join("\n")));
+            }
+        }
+
+        if has_tag("@browser") {
+            if let Ok(b) = self.browser_cdp.buffers.lock() {
+                let active_url = if b.active_url.is_empty() {
+                    "(none)"
+                } else {
+                    b.active_url.as_str()
+                };
+                let title = if b.current_title.is_empty() {
+                    "(untitled)"
+                } else {
+                    b.current_title.as_str()
+                };
+                let mut block = format!(
+                    "[Browser Context @browser]:\nconnected={} | active_url={} | title={}",
+                    b.connected, active_url, title
+                );
+                if b.console_errors.is_empty() {
+                    block.push_str("\nconsole_errors: none");
+                } else {
+                    block.push_str(&format!("\nconsole_errors ({}):", b.console_errors.len()));
+                    for err in b.console_errors.iter().rev().take(10) {
+                        let u = err.url.as_deref().unwrap_or("-");
+                        block.push_str(&format!("\n- [{}] {} ({})", err.level, err.message, u));
+                    }
+                }
+                if b.network_failures.is_empty() {
+                    block.push_str("\nnetwork_failures: none");
+                } else {
+                    block.push_str(&format!("\nnetwork_failures ({}):", b.network_failures.len()));
+                    for nf in b.network_failures.iter().rev().take(15) {
+                        let st = nf
+                            .status
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "ERR".to_string());
+                        let tag = match nf.category.as_str() {
+                            "cors" => "CORS",
+                            "http_5xx" => "HTTP 5xx",
+                            _ => "NETWORK",
+                        };
+                        block.push_str(&format!(
+                            "\n- [{tag}] {} {} (status={}) — {}",
+                            nf.method, nf.url, st, nf.error_text
+                        ));
+                    }
+                }
+                sections.push(block);
+            }
+        }
+
+        if let Some(ws) = workspace_root {
+            let tokens: Vec<&str> = user_prompt.split_whitespace().collect();
+            let mut file_candidates: Vec<String> = Vec::new();
+            for (idx, raw_tok) in tokens.iter().enumerate() {
+                let clean_tok = raw_tok.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"'));
+                if clean_tok.eq_ignore_ascii_case("@file") {
+                    if let Some(next_tok) = tokens.get(idx + 1) {
+                        let clean_next = next_tok.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"'));
+                        if !clean_next.is_empty() {
+                            file_candidates.push(clean_next.to_string());
+                        }
+                    }
+                } else if let Some(after_at) = clean_tok.strip_prefix('@') {
+                    let lower = after_at.to_ascii_lowercase();
+                    if !matches!(lower.as_str(), "errors" | "git" | "port" | "file" | "browser" | "")
+                        && !bot_slugs_or_names.contains(&lower)
+                    {
+                        file_candidates.push(after_at.to_string());
+                    }
+                }
+            }
+            let mut seen_files = HashSet::new();
+            for rel in file_candidates.into_iter().take(4) {
+                if !seen_files.insert(rel.clone()) {
+                    continue;
+                }
+                if let Ok(abs) = resolve_within_workspace(ws, &rel) {
+                    if abs.is_file() {
+                        if let Ok((chunk, total, has_more)) = read_file_range(ws, &rel, 1, 200) {
+                            sections.push(format!(
+                                "[Context @{rel} ({total} lines, truncated={has_more})]:\n{chunk}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        sections.join("\n\n")
+    }
+
+    pub fn notify_approval_waiter(&self, approval_id: &str, approved: bool) -> bool {
+        if let Ok(mut map) = self.approval_waiters.lock() {
+            if let Some(waiter) = map.remove(approval_id) {
+                return waiter.tx.send(approved).is_ok();
+            }
+        }
+        false
+    }
+
+    pub fn set_live_policy(&self, run_id: &str, mode: ExecutionMode, profile: PermissionProfile) {
+        if let Ok(mut map) = self.live_policies.lock() {
+            map.insert(run_id.to_string(), (mode, profile));
+        }
+    }
+
+    pub fn get_live_policy(
+        &self,
+        run_id: &str,
+        fallback_mode: &ExecutionMode,
+        fallback_profile: &PermissionProfile,
+    ) -> (ExecutionMode, PermissionProfile) {
+        if let Ok(map) = self.live_policies.lock() {
+            if let Some((m, p)) = map.get(run_id) {
+                return (m.clone(), p.clone());
+            }
+        }
+        (fallback_mode.clone(), fallback_profile.clone())
+    }
+
+    pub fn update_run_policy(
+        &self,
+        run_id: &str,
+        execution_mode: Option<ExecutionMode>,
+        permission_profile: Option<PermissionProfile>,
+    ) -> Result<(ExecutionMode, PermissionProfile)> {
+        let (cur_mode, cur_perm) = {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let row: (String, String) = conn
+                .query_row(
+                    "SELECT execution_mode, permission_profile FROM runs WHERE id = ?1",
+                    params![run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|_| anyhow!("Run not found"))?;
+            let m: ExecutionMode = serde_json::from_str(&format!("\"{}\"", row.0))
+                .unwrap_or(ExecutionMode::Execute);
+            let p: PermissionProfile = serde_json::from_str(&format!("\"{}\"", row.1))
+                .unwrap_or(PermissionProfile::AskEveryTime);
+            let next_m = execution_mode.unwrap_or(m);
+            let next_p = permission_profile.unwrap_or(p);
+            let next_m_str = serde_json::to_string(&next_m)?.trim_matches('"').to_string();
+            let next_p_str = serde_json::to_string(&next_p)?.trim_matches('"').to_string();
+            conn.execute(
+                "UPDATE runs SET execution_mode = ?2, permission_profile = ?3 WHERE id = ?1",
+                params![run_id, next_m_str, next_p_str],
+            )?;
+            (next_m, next_p)
+        };
+
+        self.set_live_policy(run_id, cur_mode.clone(), cur_perm.clone());
+        let mode_label = serde_json::to_string(&cur_mode)?.trim_matches('"').to_string();
+        let perm_label = serde_json::to_string(&cur_perm)?.trim_matches('"').to_string();
+        let _ = self.emit_event(
+            run_id,
+            "policy_updated",
+            None,
+            None,
+            &format!("Live policy switched: {mode_label} / {perm_label}"),
+            None,
+            json!({ "execution_mode": mode_label, "permission_profile": perm_label }),
+        );
+
+        // If user granted AutoApprove or FullAccess mid-run, unblock any waiting approval immediately
+        if matches!(cur_perm, PermissionProfile::AutoApprove | PermissionProfile::FullAccess) {
+            let waiters_to_wake: Vec<(String, ApprovalWaiter)> = {
+                let mut map = self.approval_waiters.lock().unwrap();
+                let matching_ids: Vec<String> = map
+                    .iter()
+                    .filter(|(_, w)| w.run_id == run_id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                matching_ids
+                    .into_iter()
+                    .filter_map(|id| map.remove(&id).map(|w| (id, w)))
+                    .collect()
+            };
+            if !waiters_to_wake.is_empty() {
+                if let Ok(conn) = self.db.conn.lock() {
+                    let now = Utc::now().to_rfc3339();
+                    let _ = conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id]);
+                    for (appr_id, waiter) in &waiters_to_wake {
+                        let _ = conn.execute(
+                            "UPDATE approvals SET decision = 'approved', decided_at = ?2 WHERE id = ?1 AND (decision IS NULL OR decision = 'pending')",
+                            params![appr_id, now],
+                        );
+                        let _ = conn.execute(
+                            "UPDATE tool_calls SET side_effect_state = 'approved', updated_at = ?2 WHERE id = ?1",
+                            params![waiter.tool_call_id, now],
+                        );
+                    }
+                }
+                for (_id, waiter) in waiters_to_wake {
+                    let _ = waiter.tx.send(true);
+                }
+            }
+        }
+
+        Ok((cur_mode, cur_perm))
+    }
+
+    pub fn emit_event(
+        &self,
+        run_id: &str,
+        kind: &str,
+        agent_id: Option<&str>,
+        tool_call_id: Option<&str>,
+        summary: &str,
+        artifact_id: Option<&str>,
+        payload: Value,
+    ) -> Result<RunEvent> {
+        let now = Utc::now().to_rfc3339();
+        let seq: i64 = {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let next: i64 = conn
+                .query_row("SELECT last_seq + 1 FROM runs WHERE id = ?1", params![run_id], |r| r.get(0))
+                .unwrap_or(1);
+            conn.execute("UPDATE runs SET last_seq = ?2 WHERE id = ?1", params![run_id, next])?;
+            conn.execute(
+                "INSERT INTO run_events(run_id, seq, timestamp, kind, agent_id, tool_call_id, summary, artifact_id, payload_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    run_id,
+                    next,
+                    now,
+                    kind,
+                    agent_id,
+                    tool_call_id,
+                    summary,
+                    artifact_id,
+                    payload.to_string()
+                ],
+            )?;
+            next
+        };
+        let ev = RunEvent {
+            run_id: run_id.to_string(),
+            seq,
+            timestamp: now,
+            kind: kind.to_string(),
+            agent_id: agent_id.map(String::from),
+            tool_call_id: tool_call_id.map(String::from),
+            summary: summary.to_string(),
+            artifact_id: artifact_id.map(String::from),
+            payload,
+        };
+        let _ = self.event_bus.send(ev.clone());
+        Ok(ev)
+    }
+
+    pub fn cancel_run(&self, run_id: &str) -> Result<Vec<String>> {
+        let mut canceled_ids = vec![run_id.to_string()];
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let mut stmt = conn.prepare("SELECT id FROM runs WHERE parent_run_id = ?1")?;
+            let children = stmt.query_map(params![run_id], |r| r.get::<_, String>(0))?;
+            for c in children.flatten() {
+                canceled_ids.push(c);
+            }
+            let now = Utc::now().to_rfc3339();
+            for id in &canceled_ids {
+                conn.execute(
+                    "UPDATE runs SET status = 'canceled', ended_at = ?2 WHERE id = ?1 AND status NOT IN ('completed','failed')",
+                    params![id, now],
+                )?;
+            }
+        }
+        if let Ok(map) = self.cancel_flags.lock() {
+            for id in &canceled_ids {
+                if let Some(tx) = map.get(id) {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+        if let Ok(mut hw) = self.handover_waiters.lock() {
+            for id in &canceled_ids {
+                if let Some(tx) = hw.remove(id) {
+                    let _ = tx.send(false);
+                }
+            }
+        }
+        if let Ok(mut cw) = self.choice_waiters.lock() {
+            let matching_keys: Vec<String> = cw
+                .iter()
+                .filter(|(_, w)| canceled_ids.contains(&w.run_id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in matching_keys {
+                if let Some(w) = cw.remove(&key) {
+                    let _ = w.tx.send(None);
+                }
+            }
+        }
+        for id in &canceled_ids {
+            let _ = self.cancel_queued_run(id);
+        }
+        for id in &canceled_ids {
+            let _ = self.emit_event(
+                id,
+                "run_canceled",
+                Some("Gemini"),
+                None,
+                "Canceled by user; child processes terminated",
+                None,
+                json!({}),
+            );
+        }
+        Ok(canceled_ids)
+    }
+
+    /// Reconciles interrupted runs & in-flight tool_calls on startup so disk writes are NEVER double-applied.
+    pub fn reconcile_interrupted_runs(&self) -> Result<Vec<CrashRecoveryItem>> {
+        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE runs SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1) WHERE status IN ('running', 'queued', 'waiting_handover', 'waiting_choice', 'retrying')",
+            params![now],
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT tc.id, tc.run_id, tc.tool_name, tc.args_json, tc.post_hashes_json, tc.side_effect_state, r.workspace_root
+             FROM tool_calls tc JOIN runs r ON r.id = tc.run_id
+             WHERE tc.side_effect_state IN ('executing', 'approved')",
+        )?;
+        let rows: Vec<(String, String, String, String, Option<String>, String, Option<String>)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+
+        let mut items = Vec::new();
+        for (tc_id, run_id, tool_name, args_json, post_hashes_json, _state, ws_opt) in rows {
+            if matches!(
+                tool_name.as_str(),
+                "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines"
+            ) {
+                let mut reconciled = false;
+                if let (Some(ws), Some(post_str)) = (ws_opt.as_deref(), post_hashes_json.as_deref()) {
+                    if let (Ok(args_v), Ok(post_map)) = (
+                        serde_json::from_str::<Value>(&args_json),
+                        serde_json::from_str::<BTreeMap<String, Option<String>>>(post_str),
+                    ) {
+                        if let Some(rel) = args_v.get("path").and_then(|v| v.as_str()) {
+                            if let Ok(abs) = resolve_within_workspace(Path::new(ws), rel) {
+                                let disk_sha = sha256_file(&abs).ok().flatten();
+                                if post_map.get(rel).and_then(|o| o.as_ref()) == disk_sha.as_ref() {
+                                    conn.execute(
+                                        "UPDATE tool_calls SET side_effect_state = 'applied', result_summary = 'Disk state verified (not re-applied)', updated_at = ?2 WHERE id = ?1",
+                                        params![tc_id, now],
+                                    )?;
+                                    reconciled = true;
+                                    items.push(CrashRecoveryItem {
+                                        run_id: run_id.clone(),
+                                        tool_call_id: tc_id.clone(),
+                                        tool_name: tool_name.clone(),
+                                        state: "applied".into(),
+                                        message: "Confirmed patch was already written to disk; skipped duplicate apply.".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if !reconciled {
+                    conn.execute(
+                        "UPDATE tool_calls SET side_effect_state = 'uncertain', result_summary = 'Outcome uncertain due to interruption', updated_at = ?2 WHERE id = ?1",
+                        params![tc_id, now],
+                    )?;
+                    items.push(CrashRecoveryItem {
+                        run_id,
+                        tool_call_id: tc_id,
+                        tool_name,
+                        state: "uncertain".into(),
+                        message: "Side effect is uncertain after interruption; choose restore or dismiss.".into(),
+                    });
+                }
+            } else {
+                conn.execute(
+                    "UPDATE tool_calls SET side_effect_state = 'uncertain', result_summary = 'External/terminal action interrupted', updated_at = ?2 WHERE id = ?1",
+                    params![tc_id, now],
+                )?;
+                items.push(CrashRecoveryItem {
+                    run_id,
+                    tool_call_id: tc_id,
+                    tool_name,
+                    state: "uncertain".into(),
+                    message: "External or terminal command was interrupted; re-verification recommended.".into(),
+                });
+            }
+        }
+        Ok(items)
+    }
+
+    pub fn coding_tool_definitions() -> Vec<ToolDefinition> {
+        Self::coding_tool_definitions_full(true)
+    }
+
+    pub fn coding_tool_definitions_full(has_workspace: bool) -> Vec<ToolDefinition> {
+        let mut tools = vec![
+            ToolDefinition {
+                name: "web_search".into(),
+                description: "Multi-source web search and page verification (DuckDuckGo, MediaWiki, GitHub Docs, crates.io, optional Tavily)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "verify_pages": { "type": "boolean", "default": true }
+                    },
+                    "required": ["query"]
+                }),
+            },
+            ToolDefinition {
+                name: "free_api_search".into(),
+                description: "Search the embedded catalog of 1,150+ keyless free HTTPS public service APIs (weather, finance, geocoding, dictionaries, github, science, security, etc.)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "category": { "type": "string" },
+                        "limit": { "type": "integer", "default": 12 }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "free_api_request".into(),
+                description: "Send a safe HTTPS GET or POST request to a public keyless REST API endpoint and inspect the JSON/text response".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "method": { "type": "string", "enum": ["GET", "POST"], "default": "GET" },
+                        "query_params": { "type": "object" },
+                        "headers": { "type": "object" },
+                        "json_body": { "type": "object" }
+                    },
+                    "required": ["url"]
+                }),
+            },
+            ToolDefinition {
+                name: "browser_run".into(),
+                description: "Run a visible persistent Playwright browser session (Work/Personal profile) to search the web, open pages, read DOM/accessibility trees, click, type, and take screenshots".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "allowed_origins": { "type": "array", "items": { "type": "string" } },
+                        "profile_id": { "type": "string" },
+                        "headless": { "type": "boolean" },
+                        "viewport": { "type": "object" },
+                        "confirmed": { "type": "boolean" },
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "action": { "type": "string" },
+                                    "url": { "type": "string" },
+                                    "value": { "type": "string" },
+                                    "selector": { "type": "string" },
+                                    "role": { "type": "string" },
+                                    "label": { "type": "string" }
+                                },
+                                "required": ["action"]
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }),
+            },
+            ToolDefinition {
+                name: "verify_ui".into(),
+                description: "Verify the rendered web UI across Desktop (1280x800) and Mobile (390x844) viewports, asserting zero console/network errors and zero horizontal overflow".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "profile_id": { "type": "string" },
+                        "confirmed": { "type": "boolean" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "computer_use".into(),
+                description: "Operate the live Windows Desktop and real visible browser with visible animated Blue click-through overlay cursor. Supports a single `action` OR sequential `actions: [...]` batch in one call (launch_app, wait_window, attach_window, list_windows, capture_screen, snapshot, move_cursor, click, double_click, right_click, drag, type_text, set_text, press_key, hotkey, scroll, clipboard, handover, close). Pass desktop=true + screen_x/screen_y to click anywhere on the real desktop screen.".into(),
+                parameters: {
+                    let mut props = serde_json::Map::new();
+                    let base = json!({
+                        "mode": { "type": "string", "enum": ["win32_desktop", "browser"] },
+                        "action": { "type": "string", "enum": ["discover_apps", "capture_screen", "launch_app", "wait_window", "attach_window", "list_windows", "open_url", "search_web", "snapshot", "move_cursor", "click", "double_click", "right_click", "drag", "type_text", "set_text", "press_key", "hotkey", "scroll", "clipboard", "handover", "close"] },
+                        "actions": {
+                            "type": "array",
+                            "description": "Sequential batch of computer_use steps to execute in one tool call",
+                            "items": {
+                                "type": "object",
+                                "properties": { "action": { "type": "string" } },
+                                "required": ["action"]
+                            }
+                        },
+                        "stop_on_error": { "type": "boolean", "default": true },
+                        "timeout_ms": { "type": "integer" },
+                        "poll_ms": { "type": "integer" },
+                        "url": { "type": "string" },
+                        "query": { "type": "string" },
+                        "app": { "type": "string" },
+                        "arg": { "type": "string" },
+                        "reason": { "type": "string" },
+                        "challenge": { "type": "string" },
+                        "confirmed": { "type": "boolean" },
+                        "skip_screenshot": { "type": "boolean" },
+                        "skip_vision": { "type": "boolean" },
+                        "profile_id": { "type": "string" },
+                        "window_title": { "type": "string" },
+                        "hwnd": { "type": "integer" }
+                    });
+                    let extra = json!({
+                        "desktop": { "type": "boolean" },
+                        "real_mouse": { "type": "boolean" },
+                        "replace": { "type": "boolean" },
+                        "isolated": { "type": "boolean" },
+                        "selector": { "type": "string" },
+                        "from_selector": { "type": "string" },
+                        "to_selector": { "type": "string" },
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "x1": { "type": "integer" },
+                        "y1": { "type": "integer" },
+                        "x2": { "type": "integer" },
+                        "y2": { "type": "integer" },
+                        "screen_x": { "type": "integer" },
+                        "screen_y": { "type": "integer" },
+                        "screen_x1": { "type": "integer" },
+                        "screen_y1": { "type": "integer" },
+                        "screen_x2": { "type": "integer" },
+                        "screen_y2": { "type": "integer" },
+                        "from": { "type": "object" },
+                        "to": { "type": "object" },
+                        "steps": { "type": "integer" },
+                        "text": { "type": "string" },
+                        "op": { "type": "string", "enum": ["get", "set"] },
+                        "redact": { "type": "boolean", "default": true },
+                        "key": { "type": "string" },
+                        "keys": { "type": "array", "items": { "type": "string" } },
+                        "delta_y": { "type": "integer" }
+                    });
+                    if let Value::Object(m) = base {
+                        props.extend(m);
+                    }
+                    if let Value::Object(m) = extra {
+                        props.extend(m);
+                    }
+                    json!({ "type": "object", "properties": props })
+                },
+            },
+            ToolDefinition {
+                name: "terminal_exec".into(),
+                description: "Run a structured shell, CLI, test, lint, or build command (uses selected project workspace, or scratch dir if no project is selected)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "executable": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "timeout_ms": { "type": "integer", "default": 30000 }
+                    },
+                    "required": ["executable"]
+                }),
+            },
+            ToolDefinition {
+                name: "search_skills".into(),
+                description: "Search available SKILL.md workflows by keyword on demand before loading one".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "default": 8 }
+                    },
+                    "required": ["query"]
+                }),
+            },
+            ToolDefinition {
+                name: "load_skill".into(),
+                description: "Load a specific SKILL.md instruction set and its resources by exact skill name (Level 2/3) only when relevant to the user's request".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "name": { "type": "string" } },
+                    "required": ["name"]
+                }),
+            },
+            ToolDefinition {
+                name: "mcp_list_tools".into(),
+                description: "List connected MCP servers, their connection status, and available tool schemas (use server_name and optional query filter to inspect inputSchema before calling mcp_call)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "server_name": { "type": "string", "description": "Optional MCP server name or ID (omit to list all enabled MCP servers)" },
+                        "query": { "type": "string", "description": "Optional keyword filter for tool names/descriptions" },
+                        "reconnect": { "type": "boolean", "default": false, "description": "Set true to force reconnecting/probing the MCP server" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "mcp_call".into(),
+                description: "Invoke a tool on a connected local stdio (persistent bridge, e.g. Roblox Studio) or remote Streamable HTTP MCP server".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "server_name": { "type": "string" },
+                        "tool_name": { "type": "string" },
+                        "arguments": { "type": "object" }
+                    },
+                    "required": ["server_name", "tool_name"]
+                }),
+            },
+            ToolDefinition {
+                name: "delegate_subagents".into(),
+                description: "Ping and delegate independent sub-tasks to parallel Studio bots by bot_id, bot_slug, or bot name (e.g. 'Atlas', 'Nova', 'reviewer'), collecting each bot's completed report back to the coordinator".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "bot_slug": { "type": "string", "description": "Target bot slug or name from the Studio Team Bots list" },
+                                    "bot_name": { "type": "string" },
+                                    "bot_id": { "type": "string" },
+                                    "goal": { "type": "string" },
+                                    "target_files": { "type": "array", "items": { "type": "string" } }
+                                },
+                                "required": ["goal"]
+                            }
+                        }
+                    },
+                    "required": ["tasks"]
+                }),
+            },
+            ToolDefinition {
+                name: "update_plan".into(),
+                description: "Update the live execution plan steps shown in the Studio UI (pending/in_progress/done/failed)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string" },
+                                    "status": { "type": "string" }
+                                },
+                                "required": ["title", "status"]
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }),
+            },
+            ToolDefinition {
+                name: "memory_read".into(),
+                description: "Read saved memory entries from workspace or global scope".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "scope": { "type": "string", "default": "workspace" } }
+                }),
+            },
+            ToolDefinition {
+                name: "memory_save".into(),
+                description: "Persist project decisions or conventions for future conversations".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "scope": { "type": "string", "default": "workspace" },
+                        "key": { "type": "string" },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["key", "value"]
+                }),
+            },
+            ToolDefinition {
+                name: "connector_read".into(),
+                description: "Inspect connected service accounts, Render/Vercel services & masked env vars, Supabase/Neon/Cloudflare resources, or Linear issues (read-only)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list_connectors", "github_repos", "render_services", "render_deploys", "render_logs", "render_env", "vercel_projects", "vercel_deployments", "vercel_logs", "vercel_domains", "supabase_projects", "supabase_migrations", "neon_projects", "neon_branches", "cloudflare_resources", "linear_issues"] },
+                        "target_id": { "type": "string" },
+                        "project_id": { "type": "string" },
+                        "deploy_id": { "type": "string" },
+                        "team_id": { "type": "string" },
+                        "account_id": { "type": "string" },
+                        "owner_id": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "connector_action".into(),
+                description: "Approval-gated service mutation: trigger Render/Vercel deploys, sync Vault env vars, import Supabase keys to Vault, create Neon branch, purge Cloudflare cache, comment on Linear issue, or notify Slack/Discord".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["render_deploy", "render_env_sync", "vercel_deploy", "vercel_env_sync", "supabase_import_vault", "neon_create_branch", "cloudflare_purge_cache", "linear_comment", "notify"] },
+                        "target_id": { "type": "string" },
+                        "project_id": { "type": "string" },
+                        "project_name": { "type": "string" },
+                        "account_id": { "type": "string" },
+                        "team_id": { "type": "string" },
+                        "branch_name": { "type": "string" },
+                        "issue_id": { "type": "string" },
+                        "body": { "type": "string" },
+                        "provider": { "type": "string", "enum": ["slack", "discord"] },
+                        "title": { "type": "string" },
+                        "message": { "type": "string" },
+                        "clear_cache": { "type": "boolean" },
+                        "target": { "type": "string" },
+                        "env_vars": { "type": "array", "items": { "type": "object" } }
+                    },
+                    "required": ["action"]
+                }),
+            },
+            ToolDefinition {
+                name: "local_http_probe".into(),
+                description: "Probe local dev APIs or inspect discovered workspace HTTP endpoints and request history (with SSRF guards and approval gating for external URLs)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["request", "endpoints", "history"], "default": "request" },
+                        "method": { "type": "string", "default": "GET" },
+                        "url": { "type": "string" },
+                        "headers": { "type": "object" },
+                        "query": { "type": "object" },
+                        "json_body": {},
+                        "body_text": { "type": "string" },
+                        "timeout_ms": { "type": "integer" },
+                        "limit": { "type": "integer", "default": 20 },
+                        "confirmed": { "type": "boolean" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "db_inspect_query".into(),
+                description: "Discover workspace SQLite/PostgreSQL databases, list tables/columns, fetch rows, or run SQL queries (read-only allowed directly; mutating SQL requires user approval)".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["discover", "tables", "rows", "query"], "default": "tables" },
+                        "connection_id": { "type": "string" },
+                        "url": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["sqlite", "postgres"] },
+                        "table": { "type": "string" },
+                        "sql": { "type": "string" },
+                        "limit": { "type": "integer", "default": 50 },
+                        "offset": { "type": "integer", "default": 0 },
+                        "confirmed": { "type": "boolean" }
+                    }
+                }),
+            },
+            ToolDefinition {
+                name: "ask_user_choice".into(),
+                description: "Pause execution and ask the user to choose one or more structured options (and optionally enter custom text) before proceeding.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short heading for the choice card" },
+                        "question": { "type": "string", "description": "Clear question explaining the decision needed" },
+                        "options": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "label": { "type": "string" },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["label"]
+                            }
+                        },
+                        "allow_multiple": { "type": "boolean", "default": false },
+                        "allow_custom": { "type": "boolean", "default": false }
+                    },
+                    "required": ["question", "options"]
+                }),
+            },
+        ];
+
+        if has_workspace {
+            tools.extend(vec![
+                ToolDefinition {
+                    name: "github_workspace_status".into(),
+                    description: "Inspect git branch, ahead/behind, modified/untracked files, and auto-detected Render/Vercel bindings for the workspace".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                },
+                ToolDefinition {
+                    name: "github_commit".into(),
+                    description: "Stage and commit workspace changes locally after running the mandatory Secret Leak Guard check (never pushes automatically)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "message": { "type": "string" },
+                            "files": { "type": "array", "items": { "type": "string" } },
+                            "stage_all": { "type": "boolean", "default": true }
+                        },
+                        "required": ["message"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "github_push".into(),
+                    description: "Push committed workspace branch to remote via ephemeral loopback GIT_ASKPASS after leak scan (approval-gated)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "remote": { "type": "string", "default": "origin" },
+                            "branch": { "type": "string" },
+                            "set_upstream": { "type": "boolean", "default": false }
+                        }
+                    }),
+                },
+                ToolDefinition {
+                    name: "github_create_pr".into(),
+                    description: "Create a GitHub Pull Request using the connected GitHub account (approval-gated)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string" },
+                            "head": { "type": "string" },
+                            "base": { "type": "string" },
+                            "body": { "type": "string" },
+                            "owner": { "type": "string" },
+                            "repo": { "type": "string" },
+                            "draft": { "type": "boolean", "default": false }
+                        },
+                        "required": ["title"]
+                    }),
+                },
+            ]);
+        }
+
+        if has_workspace {
+            tools.extend(vec![
+                ToolDefinition {
+                    name: "folder_tree".into(),
+                    description: "Inspect the workspace directory tree as structured JSON".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "max_depth": { "type": "integer", "default": 4 } }
+                    }),
+                },
+                ToolDefinition {
+                    name: "glob_files".into(),
+                    description: "Find workspace files matching a glob pattern (e.g. **/*.ts)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "pattern": { "type": "string" } },
+                        "required": ["pattern"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "grep_text".into(),
+                    description: "Search workspace files for text or symbol names".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "query": { "type": "string" } },
+                        "required": ["query"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "read_file_range".into(),
+                    description: "Read a 1-indexed line range from a workspace file".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer", "default": 1 },
+                            "end_line": { "type": "integer", "default": 200 }
+                        },
+                        "required": ["path"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "edit_file_block".into(),
+                    description: "Replace an exact target snippet in a file with replacement code (surgical patch)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "target": { "type": "string" },
+                            "replacement": { "type": "string" }
+                        },
+                        "required": ["path", "target", "replacement"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "edit_file_lines".into(),
+                    description: "Replace an exact 1-indexed line range (start_line..=end_line) in a file with new code".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start_line": { "type": "integer", "minimum": 1 },
+                            "end_line": { "type": "integer", "minimum": 1 },
+                            "replacement": { "type": "string" }
+                        },
+                        "required": ["path", "start_line", "end_line", "replacement"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "delete_file".into(),
+                    description: "Safely delete an obsolete file inside the workspace".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" }
+                        },
+                        "required": ["path"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "apply_patch".into(),
+                    description: "Create a new file or replace an entire file with diff preview".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "new_content": { "type": "string" }
+                        },
+                        "required": ["path", "new_content"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "revert_patch".into(),
+                    description: "Revert an agent patch while preserving subsequent user edits".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "agent_before": { "type": "string" },
+                            "agent_after": { "type": "string" }
+                        },
+                        "required": ["path", "agent_before", "agent_after"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "git_inspect".into(),
+                    description: "Read-only git inspection: status, diff, diff_full, or log".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "subcommand": { "type": "string", "enum": ["status", "diff", "diff_full", "log"] } },
+                        "required": ["subcommand"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "process_document".into(),
+                    description: "Extract structured text/sheets/pages/entries from .xlsx/.xls/.csv/.pdf/.docx/.zip or generate clean .xlsx/.docx/.pdf files inside the workspace".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["extract", "generate_xlsx", "generate_docx", "generate_pdf"] },
+                            "path": { "type": "string" },
+                            "output_path": { "type": "string" },
+                            "extract_zip_to": { "type": "string" },
+                            "title": { "type": "string" },
+                            "sheets": { "type": "array", "items": { "type": "object" } },
+                            "paragraphs": { "type": "array", "items": { "type": "string" } },
+                            "lines": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": ["action"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "workspace_diagnostics".into(),
+                    description: "Run structured compiler/typecheck/lint diagnostics (cargo check, tsc, eslint, ruff) and return normalized file/line/severity entries".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["auto", "rust", "typescript", "eslint", "python"], "default": "auto" },
+                            "path": { "type": "string" },
+                            "max_diagnostics": { "type": "integer", "default": 50 }
+                        }
+                    }),
+                },
+                ToolDefinition {
+                    name: "code_outline".into(),
+                    description: "Extract structured symbol outline (functions, classes, structs, traits, interfaces, headings) with line numbers from a workspace file".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "max_symbols": { "type": "integer", "default": 150 }
+                        },
+                        "required": ["path"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "dev_server_manage".into(),
+                    description: "Manage the workspace dev/preview server (start, stop, status, logs) shared with the Studio Live Preview panel".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["start", "stop", "status", "logs"] },
+                            "command": { "type": "string" },
+                            "port": { "type": "integer" },
+                            "id": { "type": "string" },
+                            "tail_lines": { "type": "integer", "default": 60 }
+                        },
+                        "required": ["action"]
+                    }),
+                },
+                ToolDefinition {
+                    name: "env_audit".into(),
+                    description: "Cross-reference env variable usages in source code against .env*, .env.example, Vault metadata, .gitignore, and secret leak scan (never outputs plaintext secrets)".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "include_locations": { "type": "boolean", "default": true },
+                            "max_files": { "type": "integer", "default": 1000 }
+                        }
+                    }),
+                },
+                ToolDefinition {
+                    name: "audit_packages".into(),
+                    description: "Audit workspace package.json, Cargo.toml, and pyproject.toml manifests for missing lockfiles, unpinned specs, and known deprecated/vulnerable packages".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "run_online_audit": { "type": "boolean", "default": false },
+                            "max_manifests": { "type": "integer", "default": 20 }
+                        }
+                    }),
+                },
+            ]);
+        }
+
+        tools
+    }
+
+    /// Executes a single gated tool call inside a run, enforcing deterministic pre-tool hooks, permission matrix, and disk hash tracking.
+    pub async fn execute_tool_call_gated(
+        &self,
+        run_id: &str,
+        bot_name: &str,
+        goal: &str,
+        workspace_root: &Path,
+        mode: &ExecutionMode,
+        profile: &PermissionProfile,
+        scope_nonce: &str,
+        tool_name: &str,
+        args: &Value,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(String, Option<ApprovalRequestPayload>)> {
+        check_pre_tool_hooks_in_workspace(tool_name, args, Some(workspace_root))?;
+
+        let args_str = args.to_string();
+        if is_action_denied(&self.db, run_id, tool_name, &args_str) {
+            return Err(anyhow!(
+                "This action ({tool_name}) was rejected earlier; cannot repeat without new user approval"
+            ));
+        }
+
+        let explicit_confirmed = args
+            .get("confirmed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut candidate_urls: Vec<String> = Vec::new();
+        if let Some(u) = args.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            candidate_urls.push(u.trim().to_string());
+        }
+        if args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("search_web"))
+            && args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            candidate_urls.push("https://duckduckgo.com/".to_string());
+        }
+        if matches!(tool_name, "browser_run" | "browser_step" | "verify_ui") {
+            if let Some(arr) = args.get("steps").and_then(|v| v.as_array()) {
+                for st in arr {
+                    if let Some(u) = st.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        candidate_urls.push(u.trim().to_string());
+                    }
+                }
+            }
+        }
+        if tool_name == "computer_use" {
+            if let Some(arr) = args.get("actions").and_then(|v| v.as_array()) {
+                for st in arr {
+                    if let Some(u) = st.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        candidate_urls.push(u.trim().to_string());
+                    } else if st
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|a| a.trim().eq_ignore_ascii_case("search_web"))
+                    {
+                        candidate_urls.push("https://duckduckgo.com/".to_string());
+                    }
+                }
+            }
+        }
+        let mut normalized_allowed_origins: Vec<(String, String, u16)> = Vec::new();
+        if let Some(arr) = args.get("allowed_origins").and_then(|v| v.as_array()) {
+            for orig in arr {
+                if let Some(u) = orig.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(key) = normalize_origin_key(u) {
+                        normalized_allowed_origins.push(key);
+                    }
+                }
+            }
+        }
+
+        let mut force_plain_http_confirm = false;
+        if matches!(
+            tool_name,
+            "browser_run" | "browser_step" | "verify_ui" | "computer_use"
+        ) {
+            for u in &candidate_urls {
+                match browser_cdp::validate_browser_url(u, explicit_confirmed) {
+                    Ok(_) => {}
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("Plain remote HTTP URL") {
+                            force_plain_http_confirm = true;
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        let safety = if matches!(
+            tool_name,
+            "browser_run" | "browser_step" | "verify_ui" | "computer_use"
+        ) {
+            let mut joined_action = String::new();
+            let mut joined_selector = String::new();
+            let mut joined_text = String::new();
+            collect_computer_step_safety_fields(
+                args,
+                &mut joined_action,
+                &mut joined_selector,
+                &mut joined_text,
+            );
+            if tool_name == "computer_use" {
+                if let Some(actions) = args.get("actions").and_then(|v| v.as_array()) {
+                    for st in actions {
+                        collect_computer_step_safety_fields(
+                            st,
+                            &mut joined_action,
+                            &mut joined_selector,
+                            &mut joined_text,
+                        );
+                    }
+                }
+            } else if let Some(steps) = args.get("steps").and_then(|v| v.as_array()) {
+                for st in steps {
+                    if let Some(a) = st.get("action").and_then(|v| v.as_str()) {
+                        joined_action.push(' ');
+                        joined_action.push_str(a);
+                    }
+                    if let Some(s) = st.get("selector").and_then(|v| v.as_str()) {
+                        joined_selector.push(' ');
+                        joined_selector.push_str(s);
+                    }
+                    if let Some(l) = st.get("label").and_then(|v| v.as_str()) {
+                        joined_selector.push(' ');
+                        joined_selector.push_str(l);
+                    }
+                    if let Some(v) = st.get("value").and_then(|v| v.as_str()) {
+                        joined_text.push(' ');
+                        joined_text.push_str(v);
+                    }
+                }
+            }
+            if candidate_urls.is_empty() && tool_name == "computer_use" {
+                let snap = self.browser_cdp.inspect_snapshot().await;
+                if let Some(u) = snap
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    candidate_urls.push(u.to_string());
+                }
+            }
+            let url_refs: Vec<&str> = candidate_urls.iter().map(|s| s.as_str()).collect();
+            Some(browser_cdp::classify_browser_or_computer_action(
+                &url_refs,
+                &joined_action,
+                &joined_selector,
+                &joined_text,
+                explicit_confirmed,
+            ))
+        } else {
+            None
+        };
+
+        let is_read_only_api = tool_name == "free_api_request"
+            && args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET")
+                .eq_ignore_ascii_case("GET");
+        let is_read_only_browser = (tool_name == "browser_run" || tool_name == "browser_step")
+            && !force_plain_http_confirm
+            && !safety.as_ref().is_some_and(|s| s.is_dangerous_external)
+            && args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .is_some_and(|steps| {
+                    !steps.is_empty()
+                        && steps.iter().all(|st| {
+                            matches!(
+                                st.get("action").and_then(|a| a.as_str()).unwrap_or(""),
+                                "open"
+                                    | "search"
+                                    | "accessibility_tree"
+                                    | "extract_text"
+                                    | "extract_links"
+                                    | "scroll"
+                                    | "screenshot"
+                                    | "assert_text"
+                                    | "assert_url"
+                                    | "wait_for"
+                            )
+                        })
+                });
+        let is_single_computer_action_read_only = |step: &Value| -> bool {
+            let act = step
+                .get("action")
+                .and_then(|a| a.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match act.as_str() {
+                "discover_apps" | "capture_screen" | "snapshot" | "list_windows"
+                | "attach_window" | "wait_window" | "move_cursor"
+                | "scroll" | "handover" | "close" => true,
+                "clipboard" => step
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("get")
+                    .trim()
+                    .eq_ignore_ascii_case("get"),
+                _ => false,
+            }
+        };
+        let is_read_only_computer = tool_name == "computer_use"
+            && !force_plain_http_confirm
+            && !safety.as_ref().is_some_and(|s| s.is_dangerous_external)
+            && if let Some(actions) = args.get("actions").and_then(|v| v.as_array()) {
+                !actions.is_empty() && actions.iter().all(is_single_computer_action_read_only)
+            } else {
+                is_single_computer_action_read_only(args)
+            };
+        let is_doc_extract = tool_name == "process_document"
+            && args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("extract")
+                == "extract";
+
+        let is_git_push = tool_name == "terminal_exec" && {
+            let exe = args.get("executable").and_then(|v| v.as_str()).unwrap_or("");
+            let joined = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            is_git_push_command(exe, &joined)
+        };
+
+        let is_read_only_mcp_call = tool_name == "mcp_call" && {
+            let tn = args
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            tn.starts_with("get_")
+                || tn.starts_with("list_")
+                || tn.starts_with("search_")
+                || tn.starts_with("inspect_")
+                || tn.starts_with("read_")
+                || tn.ends_with("_info")
+                || tn.ends_with("_status")
+                || tn.ends_with("_list")
+                || tn.ends_with("_get")
+                || tn.ends_with("_read")
+                || matches!(
+                    tn.as_str(),
+                    "script_read" | "script_search" | "script_grep" | "get_studio_state" | "get_console_output"
+                )
+        };
+        let mcp_record_opt = if tool_name == "mcp_call" {
+            let sn = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
+            find_mcp_record(&self.db, sn).ok().flatten()
+        } else {
+            None
+        };
+        let is_local_stdio_mcp = mcp_record_opt
+            .as_ref()
+            .is_some_and(|r| r.transport == "stdio");
+        let is_local_http_mcp = mcp_record_opt
+            .as_ref()
+            .filter(|r| r.transport != "stdio")
+            .and_then(|r| crate::api_tester::validate_http_tester_url(&r.command_or_url, true).ok())
+            .is_some_and(|parsed| {
+                let host = parsed
+                    .host_str()
+                    .unwrap_or("")
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_ascii_lowercase();
+                matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+            });
+
+        if tool_name == "dev_server_manage" {
+            crate::devtools::validate_dev_server_manage_args(args)?;
+        }
+        let local_http_probe_act = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("request")
+            .trim()
+            .to_ascii_lowercase();
+        let is_local_http_probe_meta = tool_name == "local_http_probe"
+            && matches!(local_http_probe_act.as_str(), "endpoints" | "history");
+        let is_local_http_probe_localhost =
+            if tool_name == "local_http_probe" && !is_local_http_probe_meta {
+                if let Some(raw_u) = args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    // Always enforce SSRF/metadata blocks immediately at the gate
+                    let parsed = crate::api_tester::validate_http_tester_url(raw_u, true)?;
+                    let host = parsed
+                        .host_str()
+                        .unwrap_or("")
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_ascii_lowercase();
+                    matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+        let is_local_http_probe_read = is_local_http_probe_meta
+            || (tool_name == "local_http_probe"
+                && local_http_probe_act == "request"
+                && is_local_http_probe_localhost
+                && matches!(
+                    args.get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("GET")
+                        .trim()
+                        .to_ascii_uppercase()
+                        .as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                ));
+        let is_readonly_db_inspect = tool_name == "db_inspect_query" && {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("tables");
+            match act {
+                "discover" | "tables" | "rows" => true,
+                "query" => {
+                    let sql = args.get("sql").and_then(|v| v.as_str()).unwrap_or("");
+                    crate::db_explorer::is_readonly_sql(sql)
+                }
+                _ => false,
+            }
+        };
+        let is_readonly_dev_server = tool_name == "dev_server_manage"
+            && matches!(
+                args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+                "status" | "logs" | "stop"
+            );
+        let is_offline_pkg_audit = tool_name == "audit_packages"
+            && !args.get("run_online_audit").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        let class = match tool_name {
+            "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "read_file" | "git_inspect"
+            | "web_search" | "free_api_search" | "search_skills" | "load_skill" | "update_plan"
+            | "memory_read" | "memory_save" | "delegate_subagents" | "mcp_list_tools"
+            | "github_workspace_status" | "connector_read"
+            | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice" => {
+                ToolActionClass::WorkspaceRead
+            }
+            "audit_packages" if is_offline_pkg_audit => ToolActionClass::WorkspaceRead,
+            "audit_packages" => ToolActionClass::TerminalTestOrBuild,
+            "dev_server_manage" if is_readonly_dev_server => ToolActionClass::WorkspaceRead,
+            "dev_server_manage" => ToolActionClass::TerminalTestOrBuild,
+            "local_http_probe" if is_local_http_probe_read => ToolActionClass::WorkspaceRead,
+            "local_http_probe" if is_local_http_probe_localhost => ToolActionClass::BrowserLocalTest,
+            "local_http_probe" => ToolActionClass::ExternalPaidOrRelease,
+            "db_inspect_query" if is_readonly_db_inspect => ToolActionClass::WorkspaceRead,
+            "db_inspect_query" => ToolActionClass::ExternalPaidOrRelease,
+            "process_document" if is_doc_extract => ToolActionClass::WorkspaceRead,
+            "process_document" => ToolActionClass::WorkspacePatch,
+            "free_api_request" if is_read_only_api => ToolActionClass::WorkspaceRead,
+            "browser_run" | "browser_step" if is_read_only_browser => ToolActionClass::WorkspaceRead,
+            "computer_use" if is_read_only_computer => ToolActionClass::WorkspaceRead,
+            "verify_ui" if force_plain_http_confirm => ToolActionClass::ExternalPaidOrRelease,
+            "verify_ui" => ToolActionClass::BrowserLocalTest,
+            "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines" | "revert_patch" | "delete_file"
+            | "github_commit" => {
+                ToolActionClass::WorkspacePatch
+            }
+            "terminal_exec" if is_git_push => ToolActionClass::ExternalPaidOrRelease,
+            "terminal_exec" => ToolActionClass::TerminalTestOrBuild,
+            "browser_run" | "browser_step" | "computer_use" | "free_api_request" => {
+                if force_plain_http_confirm || safety.as_ref().is_some_and(|s| s.is_dangerous_external) {
+                    ToolActionClass::ExternalPaidOrRelease
+                } else {
+                    ToolActionClass::BrowserLocalTest
+                }
+            }
+            "mcp_call" if is_read_only_mcp_call => ToolActionClass::WorkspaceRead,
+            "mcp_call" if is_local_stdio_mcp || is_local_http_mcp => ToolActionClass::BrowserLocalTest,
+            "mcp_call" | "github_push" | "github_create_pr" | "connector_action" => {
+                ToolActionClass::ExternalPaidOrRelease
+            }
+            _ => ToolActionClass::ExternalPaidOrRelease,
+        };
+
+        // Hard Leak Guard before even requesting approval for github_commit / github_push
+        if matches!(tool_name, "github_commit" | "github_push") {
+            if let Ok(scan) = crate::vault::scan_workspace_for_leaks(workspace_root) {
+                if !scan.ok {
+                    return Err(anyhow!(
+                        "Blocked by Leak Guard: {} secret leak(s) and {} tracked .env file(s) found in workspace.",
+                        scan.findings.len(),
+                        scan.tracked_env_files.len()
+                    ));
+                }
+            }
+        }
+
+        // R4: Enforce per-bot Chrome/Edge/Brave profile access permissions
+        let (
+            approval_kind,
+            approval_bot_id,
+            approval_browser_profile,
+            force_profile_permission_prompt,
+        ): (
+            Option<String>,
+            Option<String>,
+            Option<BrowserProfileSummary>,
+            bool,
+        ) = {
+            let uses_browser_profile = !args.get("isolated").and_then(|v| v.as_bool()).unwrap_or(false)
+                && (matches!(tool_name, "browser_run" | "browser_step" | "verify_ui")
+                    || (tool_name == "computer_use"
+                        && (args.get("mode").and_then(|v| v.as_str()) == Some("browser")
+                            || args
+                                .get("profile_id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                            || args
+                                .get("profile_dir")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                            || matches!(
+                                args.get("action").and_then(|v| v.as_str()),
+                                Some("open_url" | "search_web")
+                            )
+                            || args
+                                .get("actions")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| {
+                                    arr.iter().any(|st| {
+                                        st.get("mode").and_then(|v| v.as_str()) == Some("browser")
+                                            || st
+                                                .get("profile_id")
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|s| !s.trim().is_empty())
+                                            || st
+                                                .get("profile_dir")
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|s| !s.trim().is_empty())
+                                            || matches!(
+                                                st.get("action").and_then(|v| v.as_str()),
+                                                Some("open_url" | "search_web")
+                                            )
+                                    })
+                                }))));
+            if uses_browser_profile {
+                let (telem_bot_id, telem_profile_id) = self
+                    .run_telemetry
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(run_id).map(|t| (t.bot_id.clone(), t.browser_profile_id.clone())))
+                    .unwrap_or_default();
+                let eff_bot_id = if !telem_bot_id.trim().is_empty() {
+                    telem_bot_id
+                } else {
+                    self.db
+                        .conn
+                        .lock()
+                        .ok()
+                        .and_then(|conn| {
+                            conn.query_row(
+                                "SELECT bot_id FROM runs WHERE id = ?1 LIMIT 1",
+                                params![run_id],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                        })
+                        .unwrap_or_else(|| "bot_koordinator".to_string())
+                };
+                let req_pid = args
+                    .get("profile_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or(telem_profile_id);
+                let req_dir = args
+                    .get("profile_dir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let profiles = browser_cdp::list_browser_profiles(&self.db).unwrap_or_default();
+                let matched_profile = if let Some(ref pid) = req_pid {
+                    profiles
+                        .into_iter()
+                        .find(|p| p.id == *pid || p.name.eq_ignore_ascii_case(pid))
+                } else if let Some(dir) = req_dir {
+                    profiles
+                        .into_iter()
+                        .find(|p| p.user_data_dir.eq_ignore_ascii_case(dir))
+                } else {
+                    None
+                };
+                if let Some(prof) = matched_profile {
+                    let perm = browser_cdp::evaluate_bot_browser_permission(&self.db, &eff_bot_id, &prof.id)?;
+                    match perm.as_str() {
+                        "deny" => {
+                            return Err(anyhow!(
+                                "Browser profile access denied: Bot '{}' is blocked from using profile '{}' ({}).",
+                                bot_name,
+                                prof.name,
+                                prof.id
+                            ));
+                        }
+                        "ask" if !explicit_confirmed => (
+                            Some("browser_profile_access".to_string()),
+                            Some(eff_bot_id),
+                            Some(prof.to_summary()),
+                            true,
+                        ),
+                        _ => (None, None, None, false),
+                    }
+                } else {
+                    (None, None, None, false)
+                }
+            } else {
+                (None, None, None, false)
+            }
+        };
+
+        let is_allowlisted_test = if tool_name == "terminal_exec" && !is_git_push {
+            let exe = args.get("executable").and_then(|v| v.as_str()).unwrap_or("");
+            let argv: Vec<&str> = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            matches!(exe, "npm" | "npm.cmd" | "node" | "cargo" | "python")
+                && (argv.contains(&"test") || argv.contains(&"--test") || argv.contains(&"check"))
+        } else if tool_name == "audit_packages" {
+            true
+        } else if tool_name == "dev_server_manage" {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let cmd_opt = args.get("command").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+            act == "stop" || cmd_opt.is_none() || matches!(cmd_opt, Some("static" | "internal_static"))
+        } else {
+            false
+        };
+
+        let approved_test_origin = if matches!(class, ToolActionClass::BrowserLocalTest) {
+            if let Some(ref sf) = safety {
+                let effective_urls: Vec<&str> = candidate_urls
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && *s != "about:blank")
+                    .collect();
+                let has_url_action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| {
+                        matches!(
+                            a.trim().to_ascii_lowercase().as_str(),
+                            "open_url" | "search_web"
+                        )
+                    })
+                    || args
+                        .get("actions")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|st| {
+                                st.get("action").and_then(|v| v.as_str()).is_some_and(|a| {
+                                    matches!(
+                                        a.trim().to_ascii_lowercase().as_str(),
+                                        "open_url" | "search_web"
+                                    )
+                                })
+                            })
+                        });
+                let is_desktop_only_cu =
+                    tool_name == "computer_use" && !has_url_action && effective_urls.is_empty();
+                let all_candidates_match_allowed_origins = !effective_urls.is_empty()
+                    && !normalized_allowed_origins.is_empty()
+                    && effective_urls.iter().all(|u| {
+                        normalize_origin_key(u)
+                            .is_some_and(|key| normalized_allowed_origins.contains(&key))
+                    });
+                sf.is_local_origin
+                    || is_desktop_only_cu
+                    || is_local_stdio_mcp
+                    || is_local_http_mcp
+                    || all_candidates_match_allowed_origins
+                    || explicit_confirmed
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let mut decision = evaluate_permission_matrix(
+            mode,
+            profile,
+            &class,
+            true,
+            is_allowlisted_test,
+            approved_test_origin,
+            false,
+        );
+        if force_profile_permission_prompt && *mode != ExecutionMode::PlanOnly {
+            decision = GateDecision::RequireApproval;
+        }
+        let external_target_ctx = if let Some(ref prof) = approval_browser_profile {
+            let dir_label = prof.profile_directory.as_deref().unwrap_or("Default");
+            let acct_suffix = prof
+                .account_email
+                .as_deref()
+                .map(|e| format!(" — {e}"))
+                .unwrap_or_default();
+            Some(format!("Chrome Profile: {} ({dir_label}){acct_suffix}", prof.name))
+        } else if tool_name == "db_inspect_query" {
+            args.get("sql")
+                .and_then(|v| v.as_str())
+                .map(|s| format!("SQL write: {}", s.chars().take(80).collect::<String>()))
+        } else if tool_name == "local_http_probe" {
+            args.get("url").and_then(|v| v.as_str()).map(String::from)
+        } else {
+            args.get("server_name").and_then(|v| v.as_str()).map(String::from)
+        };
+
+        let tc_id = format!("tc_{}", uuid::Uuid::new_v4().simple());
+        let target_files: Vec<String> = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|p| vec![p.to_string()])
+            .unwrap_or_default();
+        let pre_hashes = collect_file_hashes(workspace_root, &target_files);
+
+        let mut normalized_args = args.clone();
+        let mut diff_preview: Option<String> = None;
+        let mut expected_base_sha: Option<String> = None;
+        if tool_name == "apply_patch" || tool_name == "write_file" {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+            let prop = if let Some(new_c) = args
+                .get("new_content")
+                .or_else(|| args.get("content"))
+                .and_then(|v| v.as_str())
+            {
+                prepare_patch(workspace_root, path, new_c)?
+            } else if let (Some(target), Some(repl)) = (
+                args.get("target")
+                    .or_else(|| args.get("search"))
+                    .or_else(|| args.get("old_block"))
+                    .and_then(|v| v.as_str()),
+                args.get("replacement")
+                    .or_else(|| args.get("replace"))
+                    .or_else(|| args.get("new_block"))
+                    .and_then(|v| v.as_str()),
+            ) {
+                prepare_block_edit(workspace_root, path, target, repl)?
+            } else {
+                return Err(anyhow!("new_content is required"));
+            };
+            diff_preview = Some(prop.unified_diff.clone());
+            expected_base_sha = prop.base_sha256;
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.insert("new_content".into(), json!(prop.proposed_content));
+            }
+        } else if tool_name == "edit_file_block" {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+            let target = args
+                .get("target")
+                .or_else(|| args.get("old_block"))
+                .or_else(|| args.get("search"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("target is required"))?;
+            let repl = args
+                .get("replacement")
+                .or_else(|| args.get("new_block"))
+                .or_else(|| args.get("replace"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("replacement is required"))?;
+            let prop = prepare_block_edit(workspace_root, path, target, repl)?;
+            diff_preview = Some(prop.unified_diff.clone());
+            expected_base_sha = prop.base_sha256;
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.insert("new_content".into(), json!(prop.proposed_content));
+            }
+        } else if tool_name == "edit_file_lines" {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+            let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s as u64) as usize;
+            let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+            let prop = prepare_line_range_edit(workspace_root, path, s, e, repl)?;
+            diff_preview = Some(prop.unified_diff.clone());
+            expected_base_sha = prop.base_sha256;
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.insert("new_content".into(), json!(prop.proposed_content));
+            }
+        } else if tool_name == "delete_file" {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+            diff_preview = Some(format!("Delete file: {path}"));
+        }
+
+        let norm_args_str = normalized_args.to_string();
+        if norm_args_str != args_str && is_action_denied(&self.db, run_id, tool_name, &norm_args_str) {
+            return Err(anyhow!(
+                "This action ({tool_name}) was rejected earlier; cannot repeat without new user approval"
+            ));
+        }
+
+        let cmd_preview = if tool_name == "terminal_exec" {
+            let exe = args.get("executable").and_then(|v| v.as_str()).unwrap_or("");
+            let a = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default();
+            Some(format!("{exe} {a}").trim().to_string())
+        } else {
+            None
+        };
+
+        let appr_hash = compute_approval_hash(
+            tool_name,
+            &normalized_args,
+            &pre_hashes,
+            &workspace_root.to_string_lossy(),
+            scope_nonce,
+        );
+
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,approval_hash,pre_hashes_json,side_effect_state,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'planned',?8,?8)",
+                params![
+                    tc_id,
+                    run_id,
+                    bot_name,
+                    tool_name,
+                    normalized_args.to_string(),
+                    appr_hash,
+                    serde_json::to_string(&pre_hashes)?,
+                    now
+                ],
+            )?;
+        }
+
+        match decision {
+            GateDecision::PreviewOnly => {
+                let preview = diff_preview
+                    .or(cmd_preview)
+                    .unwrap_or_else(|| format!("Plan only preview: {tool_name}"));
+                let _ = self.emit_event(
+                    run_id,
+                    "plan_preview",
+                    Some(bot_name),
+                    Some(&tc_id),
+                    &format!("Plan only: {tool_name} preview ready"),
+                    None,
+                    json!({ "preview": preview }),
+                );
+                return Ok((preview, None));
+            }
+            GateDecision::RequireApproval => {
+                let req = create_pending_approval_with_context(
+                    &self.db,
+                    run_id,
+                    &tc_id,
+                    bot_name,
+                    goal,
+                    workspace_root,
+                    tool_name,
+                    &normalized_args,
+                    target_files,
+                    diff_preview,
+                    cmd_preview,
+                    external_target_ctx,
+                    None,
+                    scope_nonce,
+                    approval_kind,
+                    approval_bot_id,
+                    approval_browser_profile,
+                )?;
+                {
+                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                    conn.execute(
+                        "UPDATE runs SET status = 'waiting_approval' WHERE id = ?1",
+                        params![run_id],
+                    )?;
+                }
+                let _ = self.emit_event(
+                    run_id,
+                    "approval_required",
+                    Some(bot_name),
+                    Some(&tc_id),
+                    &format!("Awaiting approval: {tool_name}"),
+                    None,
+                    serde_json::to_value(&req)?,
+                );
+                return Ok((format!("APPROVAL_PENDING:{}", req.id), Some(req)));
+            }
+            GateDecision::Deny(msg) => return Err(anyhow!(msg)),
+            GateDecision::Allow => {}
+        }
+
+        self.run_approved_tool_call_inner(
+            run_id,
+            &tc_id,
+            bot_name,
+            workspace_root,
+            tool_name,
+            &normalized_args,
+            expected_base_sha.as_deref(),
+            cancel_rx,
+        )
+        .await
+        .map(|s| (s, None))
+    }
+
+    fn record_citations(&self, run_id: &str, items: &[Value]) {
+        if items.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.run_telemetry.lock() {
+            let t = map.entry(run_id.to_string()).or_default();
+            for item in items {
+                let url = item
+                    .get("canonical_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if url.is_empty() || t.citation_urls.insert(url) {
+                    t.citations.push(item.clone());
+                }
+            }
+        }
+    }
+
+    fn record_worker_report(&self, run_id: &str, report: &Value) {
+        if let Ok(mut map) = self.run_telemetry.lock() {
+            let t = map.entry(run_id.to_string()).or_default();
+            t.worker_reports.push(report.clone());
+        }
+    }
+
+    fn record_loaded_skill(&self, run_id: &str, skill_name: &str, body_bytes: usize) {
+        if let Ok(mut map) = self.run_telemetry.lock() {
+            let t = map.entry(run_id.to_string()).or_default();
+            if !t.loaded_skills.iter().any(|s| s.eq_ignore_ascii_case(skill_name)) {
+                t.loaded_skills.push(skill_name.to_string());
+                t.loaded_skills_bytes += body_bytes;
+            }
+        }
+    }
+
+    fn select_relevant_skills_on_demand(
+        skills: &[SkillMetadata],
+        prompt: &str,
+    ) -> Vec<SkillMetadata> {
+        let active: Vec<&SkillMetadata> = skills.iter().filter(|s| s.active_winner).collect();
+        if active.is_empty() || prompt.trim().is_empty() {
+            return Vec::new();
+        }
+        let lower = prompt.to_lowercase();
+        let mut chosen: Vec<SkillMetadata> = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Explicit @skill-name or /skill:name mentions
+        for raw_tok in prompt.split_whitespace() {
+            let tok = raw_tok
+                .trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | '(' | '"' | '\''));
+            let candidate = tok
+                .strip_prefix('@')
+                .or_else(|| tok.strip_prefix("/skill:"))
+                .unwrap_or("");
+            if candidate.len() >= 2 {
+                if let Some(m) = active
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(candidate) || s.id.eq_ignore_ascii_case(candidate))
+                {
+                    if seen.insert(m.name.clone()) {
+                        chosen.push((*m).clone());
+                    }
+                }
+            }
+        }
+
+        // 2. Exact hyphenated skill name present in prompt (e.g. "frontend-patterns")
+        if chosen.len() < 3 {
+            for s in &active {
+                if s.name.contains('-') && lower.contains(&s.name.to_lowercase()) {
+                    if seen.insert(s.name.clone()) {
+                        chosen.push((*s).clone());
+                        if chosen.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Explicit skill invocation wording ("use ... skill", "skills") -> top ranked matches
+        if chosen.is_empty()
+            && (lower.contains("skill") || lower.contains("mahorat") || lower.contains("qo'llanma"))
+        {
+            for m in search_skills_ranked(skills, prompt, 3) {
+                if seen.insert(m.name.clone()) {
+                    chosen.push(m);
+                }
+            }
+        }
+
+        // 4. For project-scoped custom skills or compact isolated catalogs, allow exact whole-word
+        // segment matches on non-generic words so explicit rule skills trigger without polluting large global catalogs
+        if chosen.is_empty() {
+            const GENERIC_WORDS: &[&str] = &[
+                "test", "code", "file", "files", "app", "web", "api", "bot", "chat", "fix", "bug",
+                "run", "build", "plan", "goal", "work", "data", "page", "make", "write", "read",
+                "edit", "open", "help", "check", "rule", "rules", "user", "mode", "tool", "tools",
+            ];
+            let prompt_words: HashSet<String> = lower
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 4 && !GENERIC_WORDS.contains(w))
+                .map(String::from)
+                .collect();
+            let compact_catalog = active.len() <= 15;
+            for s in &active {
+                let is_domain_match = [
+                    ("roblox", &["roblox", "rbxlx", "luau", "obby", "tycoon", "stud", "studiomcp", "part"][..]),
+                    ("telegram", &["telegram", "aiogram", "botfather", "tma", "telethon", "miniapp"][..]),
+                    ("threejs", &["threejs", "three.js", "webgl", "3d", "shader", "physics"][..]),
+                    ("video", &["ffmpeg", "video", "mp4", "remotion", "animation", "render"][..]),
+                    ("clone", &["clone", "reverse", "inspect", "devtools", "cdp", "replicate"][..]),
+                    ("playwright", &["playwright", "e2e", "browser", "Verify"][..]),
+                    ("security", &["security", "audit", "owasp", "xss", "ssrf", "csrf"][..]),
+                    ("mcp", &["mcp", "stdio", "streamable"][..]),
+                ]
+                .iter()
+                .any(|(slug_tok, kws)| {
+                    s.name.to_ascii_lowercase().contains(slug_tok)
+                        && kws.iter().any(|k| lower.contains(&k.to_ascii_lowercase()))
+                });
+
+                if !compact_catalog && s.source_scope != "workspace" && !is_domain_match {
+                    continue;
+                }
+                let matched_seg = is_domain_match
+                    || s.name
+                        .to_lowercase()
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|seg| seg.len() >= 4 && !GENERIC_WORDS.contains(&seg) && prompt_words.contains(seg));
+                if matched_seg && seen.insert(s.name.clone()) {
+                    chosen.push((*s).clone());
+                    if chosen.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        chosen.truncate(3);
+        chosen
+    }
+
+    async fn execute_worker_bot_task(
+        db: Arc<Database>,
+        workspace_root: PathBuf,
+        provider_id: String,
+        model_id: String,
+        caller_bot_id: String,
+        caller_bot_name: String,
+        worker_bot: Option<BotProfile>,
+        spec: WorkerTaskSpec,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Value {
+        let mut evidence_notes = Vec::new();
+        for f in &spec.target_files {
+            if let Ok((chunk, total, _)) = read_file_range(&workspace_root, f, 1, 80) {
+                evidence_notes.push(format!("{f} ({total} lines):\n{chunk}"));
+            }
+        }
+        if evidence_notes.is_empty() {
+            let query_kw = spec
+                .goal
+                .split_whitespace()
+                .find(|w| w.len() >= 3)
+                .unwrap_or("");
+            if !query_kw.is_empty() {
+                if let Ok(matches) = grep_text(&workspace_root, query_kw, 6) {
+                    if !matches.is_empty() {
+                        evidence_notes.push(serde_json::to_string(&matches).unwrap_or_default());
+                    }
+                }
+            }
+        }
+
+        let display_name = worker_bot
+            .as_ref()
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| spec.bot_slug.clone());
+        let bot_id_opt = worker_bot.as_ref().map(|b| b.id.clone());
+
+        let mut report_text = String::new();
+        if let Some(ref bot) = worker_bot {
+            let worker_provider = bot
+                .preferred_provider_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&provider_id)
+                .to_string();
+            let worker_model = bot
+                .preferred_model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&model_id)
+                .to_string();
+            if !worker_provider.trim().is_empty() && bot.id != caller_bot_id && !*cancel_rx.borrow() {
+                let ws_str = workspace_root.to_string_lossy().to_string();
+                let rules_block = load_workspace_rules_markdown(Some(&ws_str))
+                    .map(|(p, r)| format!("\n\nWorkspace Project Rules ({p}):\n{r}"))
+                    .unwrap_or_default();
+                let sys = format!(
+                    "{}\n\nYou are '{}' working collaboratively as a teammate bot inside Gemini Bots Studio (pinged by '{}').\nFocus solely on the delegated sub-task and return a concise, concrete, factual engineering report (under 350 words) back to the coordinator bot. Do not request further bot delegations.{}",
+                    bot.system_prompt, bot.name, caller_bot_name, rules_block
+                );
+                let mut user_msg = format!("Delegated task: {}\n", spec.goal);
+                if !spec.target_files.is_empty() {
+                    user_msg.push_str(&format!("Target files: {}\n", spec.target_files.join(", ")));
+                }
+                if !evidence_notes.is_empty() {
+                    user_msg.push_str(&format!("\nWorkspace snippets:\n{}\n", evidence_notes.join("\n---\n")));
+                }
+                let worker_msgs = vec![
+                    ChatMessagePayload {
+                        role: "system".into(),
+                        content: sys,
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    },
+                    ChatMessagePayload {
+                        role: "user".into(),
+                        content: user_msg,
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    },
+                ];
+                let worker_tools = vec![
+                    ToolDefinition {
+                        name: "folder_tree".into(),
+                        description: "Inspect workspace directory structure".into(),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": { "max_depth": { "type": "integer", "default": 3 } }
+                        }),
+                    },
+                    ToolDefinition {
+                        name: "glob_files".into(),
+                        description: "Find workspace files matching a glob pattern".into(),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": { "pattern": { "type": "string" } },
+                            "required": ["pattern"]
+                        }),
+                    },
+                    ToolDefinition {
+                        name: "read_file_range".into(),
+                        description: "Read a slice of lines from a workspace file".into(),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "start_line": { "type": "integer", "default": 1 },
+                                "end_line": { "type": "integer", "default": 120 }
+                            },
+                            "required": ["path"]
+                        }),
+                    },
+                    ToolDefinition {
+                        name: "grep_text".into(),
+                        description: "Search text across the workspace".into(),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": { "query": { "type": "string" } },
+                            "required": ["query"]
+                        }),
+                    },
+                    ToolDefinition {
+                        name: "web_search".into(),
+                        description: "Search public web docs and verify findings".into(),
+                        parameters: json!({
+                            "type": "object",
+                            "properties": { "query": { "type": "string" } },
+                            "required": ["query"]
+                        }),
+                    },
+                ];
+                let mut w_msgs = worker_msgs;
+                let mut was_canceled = *cancel_rx.borrow();
+                for _wstep in 0..4 {
+                    if *cancel_rx.borrow() {
+                        was_canceled = true;
+                        break;
+                    }
+                    let mut cw = cancel_rx.clone();
+                    let resp = tokio::select! {
+                        _ = async {
+                            while !*cw.borrow() {
+                                if cw.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => {
+                            was_canceled = true;
+                            break;
+                        }
+                        r = chat_completion_stream(
+                            &db,
+                            &worker_provider,
+                            &worker_model,
+                            &w_msgs,
+                            &worker_tools,
+                            12_288,
+                            None,
+                            |_| {},
+                        ) => r,
+                    };
+                    match resp {
+                        Ok(comp) => {
+                            if comp.tool_calls.is_empty() {
+                                if !comp.content.trim().is_empty() {
+                                    report_text = comp.content.trim().to_string();
+                                } else if let Some(rs) = comp.reasoning_summary {
+                                    report_text = rs.trim().to_string();
+                                }
+                                break;
+                            }
+                            w_msgs.push(ChatMessagePayload {
+                                role: "assistant".into(),
+                                content: comp.content,
+                                reasoning_content: comp.reasoning_summary,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: Some(comp.tool_calls.clone()),
+                            });
+                            for tc in comp.tool_calls {
+                                let a: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                                let out = match tc.name.as_str() {
+                                    "folder_tree" => {
+                                        let depth = a.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                                        build_folder_tree(&workspace_root, depth, 200)
+                                            .map(|t| {
+                                                evidence_notes.push("folder_tree inspected".into());
+                                                serde_json::to_string_pretty(&t).unwrap_or_default()
+                                            })
+                                            .unwrap_or_else(|er| format!("Error: {er}"))
+                                    }
+                                    "glob_files" => {
+                                        let pat = a.get("pattern").and_then(|v| v.as_str()).unwrap_or("**/*");
+                                        glob_files(&workspace_root, pat, 100)
+                                            .map(|list| {
+                                                evidence_notes.push(format!("glob '{pat}': {} files", list.len()));
+                                                serde_json::to_string_pretty(&list).unwrap_or_default()
+                                            })
+                                            .unwrap_or_else(|er| format!("Error: {er}"))
+                                    }
+                                    "read_file_range" | "read_file" => {
+                                        let p = a
+                                            .get("path")
+                                            .or_else(|| a.get("file_path"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let s = a.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                                        let e = a.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
+                                        read_file_range(&workspace_root, p, s, e)
+                                            .map(|(c, tot, _)| {
+                                                evidence_notes.push(format!("{p} ({tot} lines) inspected"));
+                                                c
+                                            })
+                                            .unwrap_or_else(|er| format!("Error: {er}"))
+                                    }
+                                    "grep_text" => {
+                                        let q = a.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                                        grep_text(&workspace_root, q, 20)
+                                            .map(|m| {
+                                                let s = serde_json::to_string_pretty(&m).unwrap_or_default();
+                                                evidence_notes.push(format!("grep '{q}': {} hits", m.len()));
+                                                s
+                                            })
+                                            .unwrap_or_else(|er| format!("Error: {er}"))
+                                    }
+                                    "web_search" => {
+                                        let q = a.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                                        let tavily = std::env::var("TAVILY_API_KEY").ok();
+                                        match search_and_verify(q, tavily.as_deref(), false).await {
+                                            Ok(sr) => {
+                                                evidence_notes.push(format!("web_search '{q}': {} hits", sr.citations.len()));
+                                                serde_json::to_string_pretty(&sr).unwrap_or_default()
+                                            }
+                                            Err(er) => format!("Error: {er}"),
+                                        }
+                                    }
+                                    other => format!("Tool {other} is restricted to coordinator"),
+                                };
+                                w_msgs.push(ChatMessagePayload {
+                                    role: "tool".into(),
+                                    content: out,
+                                    reasoning_content: None,
+                                    content_parts: None,
+                                    tool_call_id: Some(tc.id),
+                                    tool_calls: None,
+                                });
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if report_text.trim().is_empty() && was_canceled {
+                    report_text = format!("[{display_name}] Delegation canceled.");
+                } else if report_text.trim().is_empty() && !evidence_notes.is_empty() && !*cancel_rx.borrow() {
+                    w_msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: "Summarize your completed investigation concisely for the coordinator bot.".into(),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    if let Ok(syn) = chat_completion_stream(&db, &worker_provider, &worker_model, &w_msgs, &[], 8_192, None, |_| {}).await {
+                        if !syn.content.trim().is_empty() {
+                            report_text = syn.content.trim().to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        if report_text.trim().is_empty() {
+            report_text = if evidence_notes.is_empty() {
+                format!(
+                    "[{display_name}] Completed '{}' (no matching workspace files found to inspect).",
+                    spec.goal
+                )
+            } else {
+                format!(
+                    "[{display_name}] Completed '{}' with {} evidence item(s):\n{}",
+                    spec.goal,
+                    evidence_notes.len(),
+                    evidence_notes
+                        .iter()
+                        .take(3)
+                        .map(|e| e.chars().take(360).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n---\n")
+                )
+            };
+        }
+
+        let joined_notice = format!("{} joined this chat (pinged by {})", display_name, caller_bot_name);
+        json!({
+            "task_id": spec.id,
+            "bot_id": bot_id_opt,
+            "bot_slug": spec.bot_slug,
+            "bot_name": display_name,
+            "caller_bot_id": caller_bot_id,
+            "caller_bot_name": caller_bot_name,
+            "status": "completed",
+            "goal": spec.goal,
+            "delegated_goal": spec.goal,
+            "report": report_text,
+            "evidence_count": evidence_notes.len(),
+            "evidence": evidence_notes,
+            "joined_notice": joined_notice,
+        })
+    }
+
+    pub async fn await_browser_handover(
+        &self,
+        run_id: &str,
+        bot_name: &str,
+        reason: &str,
+        url: &str,
+        challenge: &str,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel::<bool>();
+        {
+            let mut hw = self
+                .handover_waiters
+                .lock()
+                .map_err(|_| anyhow!("Handover lock"))?;
+            hw.insert(run_id.to_string(), tx);
+        }
+        self.browser_cdp.set_handover_state(
+            true,
+            Some(browser_cdp::HandoverChallenge {
+                reason: reason.to_string(),
+                message: challenge.to_string(),
+                url: url.to_string(),
+            }),
+        );
+        if let Ok(conn) = self.db.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'waiting_handover' WHERE id = ?1",
+                params![run_id],
+            );
+        }
+        let _ = self.emit_event(
+            run_id,
+            "browser_handover_required",
+            Some(bot_name),
+            None,
+            &format!("Browser handover required: {reason}"),
+            None,
+            json!({
+                "run_id": run_id,
+                "reason": reason,
+                "url": url,
+                "challenge": challenge,
+            }),
+        );
+        let mut rx_cancel = cancel_rx;
+        let resumed = tokio::select! {
+            res = rx => res.unwrap_or(false),
+            _ = async {
+                while !*rx_cancel.borrow() {
+                    if rx_cancel.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => false,
+        };
+        if let Ok(mut hw) = self.handover_waiters.lock() {
+            hw.remove(run_id);
+        }
+        self.browser_cdp.set_handover_state(false, None);
+        if !resumed {
+            return Err(anyhow!("Run canceled during browser handover wait"));
+        }
+        if let Ok(conn) = self.db.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'waiting_handover'",
+                params![run_id],
+            );
+        }
+        Ok(())
+    }
+
+    pub fn pending_choice_for_run(&self, run_id: &str) -> Option<UserChoiceRequestPayload> {
+        self.choice_waiters
+            .lock()
+            .ok()?
+            .values()
+            .find(|w| w.run_id == run_id)
+            .map(|w| w.payload.clone())
+    }
+
+    pub fn resolve_user_choice(
+        &self,
+        run_id: &str,
+        choice_id: &str,
+        selected_ids: Vec<String>,
+        custom_text: Option<String>,
+    ) -> Result<bool> {
+        let mut clean_ids: Vec<String> = Vec::new();
+        for raw in selected_ids {
+            let t = raw.trim().to_string();
+            if !t.is_empty() && !clean_ids.contains(&t) {
+                clean_ids.push(t);
+            }
+        }
+        let clean_custom = custom_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let waiter = {
+            let mut cw = self
+                .choice_waiters
+                .lock()
+                .map_err(|_| anyhow!("Choice waiter lock"))?;
+            let Some(existing) = cw.get(choice_id) else {
+                return Ok(false);
+            };
+            if existing.run_id != run_id {
+                return Err(anyhow!("Choice ID does not belong to run '{run_id}'"));
+            }
+            for sid in &clean_ids {
+                if !existing.payload.options.iter().any(|o| o.id == *sid) {
+                    return Err(anyhow!("Unknown choice option id '{sid}'"));
+                }
+            }
+            if clean_custom.is_some() && !existing.payload.allow_custom {
+                return Err(anyhow!("Custom text is not enabled for this choice"));
+            }
+            if !existing.payload.allow_multiple && clean_ids.len() > 1 {
+                return Err(anyhow!("Multiple selections are not allowed for this choice"));
+            }
+            if clean_ids.is_empty() && clean_custom.is_none() {
+                return Err(anyhow!("At least one option or custom text is required"));
+            }
+            cw.remove(choice_id).unwrap()
+        };
+
+        if let Ok(conn) = self.db.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'waiting_choice'",
+                params![run_id],
+            );
+        }
+        let _ = waiter.tx.send(Some(UserChoiceResolution {
+            selected_ids: clean_ids,
+            custom_text: clean_custom,
+        }));
+        Ok(true)
+    }
+
+    pub async fn await_user_choice(
+        &self,
+        run_id: &str,
+        tc_id: &str,
+        bot_name: &str,
+        args: &Value,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<(String, Option<String>, Option<BTreeMap<String, Option<String>>>)> {
+        let question = args
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("ask_user_choice requires a non-empty 'question'"))?
+            .to_string();
+        let title = args
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Choice Required")
+            .to_string();
+        let allow_multiple = args
+            .get("allow_multiple")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let allow_custom = args
+            .get("allow_custom")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let raw_opts = args
+            .get("options")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut options: Vec<UserChoiceOption> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for (idx, item) in raw_opts.into_iter().enumerate() {
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let Some(label) = label else {
+                continue;
+            };
+            let base_id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("opt_{}", idx + 1));
+            let mut id = base_id.clone();
+            if seen_ids.contains(&id) {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{base_id}_{suffix}");
+                    if !seen_ids.contains(&candidate) {
+                        id = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            seen_ids.insert(id.clone());
+            let description = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            options.push(UserChoiceOption {
+                id,
+                label,
+                description,
+            });
+        }
+        if options.is_empty() && !allow_custom {
+            return Err(anyhow!(
+                "ask_user_choice requires at least one option unless allow_custom is true"
+            ));
+        }
+
+        let choice_id = format!("choice_{}", uuid::Uuid::new_v4().simple());
+        let payload = UserChoiceRequestPayload {
+            choice_id: choice_id.clone(),
+            run_id: run_id.to_string(),
+            tool_call_id: tc_id.to_string(),
+            title: title.clone(),
+            question,
+            options: options.clone(),
+            allow_multiple,
+            allow_custom,
+        };
+
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("Run canceled while waiting for user choice"));
+        }
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let cur_status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM runs WHERE id = ?1 LIMIT 1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(ref st) = cur_status {
+                if !st.eq_ignore_ascii_case("running") {
+                    return Err(anyhow!("Run is not running (status={st}) while waiting for user choice"));
+                }
+            }
+            let _ = conn.execute(
+                "UPDATE runs SET status = 'waiting_choice' WHERE id = ?1 AND status = 'running'",
+                params![run_id],
+            );
+        }
+
+        let (tx, rx) = oneshot::channel::<Option<UserChoiceResolution>>();
+        {
+            let mut cw = self
+                .choice_waiters
+                .lock()
+                .map_err(|_| anyhow!("Choice waiter lock"))?;
+            cw.insert(
+                choice_id.clone(),
+                ChoiceWaiter {
+                    run_id: run_id.to_string(),
+                    tool_call_id: tc_id.to_string(),
+                    payload: payload.clone(),
+                    tx,
+                },
+            );
+        }
+        let _ = self.emit_event(
+            run_id,
+            "user_choice_requested",
+            Some(bot_name),
+            Some(tc_id),
+            &format!("Waiting for user choice: {title}"),
+            None,
+            serde_json::to_value(&payload)?,
+        );
+
+        let mut rx_cancel = cancel_rx;
+        let mut was_cancelled = *rx_cancel.borrow();
+        let resolution = if was_cancelled {
+            None
+        } else {
+            tokio::select! {
+                res = rx => res.ok().flatten(),
+                _ = async {
+                    while !*rx_cancel.borrow() {
+                        if rx_cancel.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    was_cancelled = true;
+                    None
+                }
+            }
+        };
+        if *rx_cancel.borrow() {
+            was_cancelled = true;
+        }
+
+        if let Ok(mut cw) = self.choice_waiters.lock() {
+            cw.remove(&choice_id);
+        }
+
+        let Some(res) = resolution else {
+            return Err(anyhow!("Run canceled while waiting for user choice"));
+        };
+        if !was_cancelled {
+            if let Ok(conn) = self.db.conn.lock() {
+                let _ = conn.execute(
+                    "UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'waiting_choice'",
+                    params![run_id],
+                );
+            }
+        }
+
+        let selected_labels: Vec<String> = res
+            .selected_ids
+            .iter()
+            .filter_map(|id| {
+                options
+                    .iter()
+                    .find(|o| o.id == *id)
+                    .map(|o| o.label.clone())
+            })
+            .collect();
+
+        let resolved_json = json!({
+            "choice_id": choice_id,
+            "selected_ids": res.selected_ids,
+            "selected_labels": selected_labels,
+            "custom_text": res.custom_text,
+        });
+        let _ = self.emit_event(
+            run_id,
+            "user_choice_resolved",
+            Some(bot_name),
+            Some(tc_id),
+            &format!("User selected choice for: {title}"),
+            None,
+            resolved_json.clone(),
+        );
+        Ok((serde_json::to_string_pretty(&resolved_json)?, None, None))
+    }
+
+    pub async fn run_approved_tool_call_inner(
+        &self,
+        run_id: &str,
+        tc_id: &str,
+        bot_name: &str,
+        workspace_root: &Path,
+        tool_name: &str,
+        args: &Value,
+        expected_base_sha: Option<&str>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            conn.execute(
+                "UPDATE tool_calls SET side_effect_state = 'executing', updated_at = ?2 WHERE id = ?1",
+                params![tc_id, now],
+            )?;
+        }
+
+        let (summary_text, artifact_id, post_hashes): (String, Option<String>, Option<BTreeMap<String, Option<String>>>) =
+            match tool_name {
+                "folder_tree" => {
+                    let depth = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                    let tree = build_folder_tree(workspace_root, depth, 400)?;
+                    let json_str = serde_json::to_string_pretty(&tree)?;
+                    let aid = store_text_artifact(&self.db, Some(run_id), "folder_tree", "Folder Tree", &json_str)?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "folder_tree_artifact",
+                        Some(bot_name),
+                        Some(tc_id),
+                        "Workspace structure scanned",
+                        Some(&aid),
+                        json!({ "tree": tree }),
+                    );
+                    (json_str, Some(aid), None)
+                }
+                "glob_files" => {
+                    let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("**/*");
+                    let list = glob_files(workspace_root, pat, 200)?;
+                    (serde_json::to_string_pretty(&list)?, None, None)
+                }
+                "grep_text" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let matches = grep_text(workspace_root, q, 60)?;
+                    (serde_json::to_string_pretty(&matches)?, None, None)
+                }
+                "read_file_range" | "read_file" => {
+                    let path = args
+                        .get("path")
+                        .or_else(|| args.get("file_path"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                    let default_end = if tool_name == "read_file" { 1000 } else { 200 };
+                    let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(default_end) as usize;
+                    let (chunk, total, has_more) = read_file_range(workspace_root, path, s, e)?;
+                    let _ = self.emit_event(
+                        run_id,
+                        "file_opened",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Read file: {path} (lines {s}-{e})"),
+                        None,
+                        json!({ "path": path, "start_line": s, "end_line": e, "total_lines": total }),
+                    );
+                    (format!("Total lines: {total}, has_more: {has_more}\n{chunk}"), None, None)
+                }
+                "apply_patch" | "write_file" | "edit_file_block" | "edit_file_lines" => {
+                    let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+                    let new_c = if let Some(nc) = args
+                        .get("new_content")
+                        .or_else(|| args.get("content"))
+                        .and_then(|v| v.as_str())
+                    {
+                        nc.to_string()
+                    } else if tool_name == "edit_file_lines" {
+                        let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                        let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(s as u64) as usize;
+                        let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                        prepare_line_range_edit(workspace_root, path, s, e, repl)?.proposed_content
+                    } else {
+                        let target = args
+                            .get("target")
+                            .or_else(|| args.get("old_block"))
+                            .or_else(|| args.get("search"))
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("target is required"))?;
+                        let repl = args
+                            .get("replacement")
+                            .or_else(|| args.get("new_block"))
+                            .or_else(|| args.get("replace"))
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("replacement is required"))?;
+                        prepare_block_edit(workspace_root, path, target, repl)?.proposed_content
+                    };
+                    let prop = prepare_patch(workspace_root, path, &new_c)?;
+                    let expected_post_sha = crate::security::sha256_bytes(new_c.as_bytes());
+                    let mut post_map = BTreeMap::new();
+                    post_map.insert(prop.relative_path.clone(), Some(expected_post_sha.clone()));
+                    if path != prop.relative_path {
+                        post_map.insert(path.to_string(), Some(expected_post_sha));
+                    }
+                    {
+                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        conn.execute(
+                            "UPDATE tool_calls SET post_hashes_json = ?2 WHERE id = ?1",
+                            params![tc_id, serde_json::to_string(&post_map)?],
+                        )?;
+                    }
+                    let base = if expected_base_sha.is_some() {
+                        expected_base_sha.map(String::from)
+                    } else {
+                        let p = resolve_within_workspace(workspace_root, path)?;
+                        sha256_file(&p)?
+                    };
+                    let snap_id = record_pre_edit_snapshot(
+                        &self.db,
+                        Some(run_id),
+                        None,
+                        None,
+                        workspace_root,
+                        path,
+                    )
+                    .ok();
+                    let new_sha = apply_patch(workspace_root, path, base.as_deref(), &new_c)?;
+                    let _ = record_post_edit_snapshot(
+                        &self.db,
+                        Some(run_id),
+                        Some(tc_id),
+                        workspace_root,
+                        &prop.relative_path,
+                        &new_c,
+                    );
+                    if let Ok(mut tm) = self.run_telemetry.lock() {
+                        let t = tm.entry(run_id.to_string()).or_default();
+                        if !t.changed_files.contains(&prop.relative_path) {
+                            t.changed_files.push(prop.relative_path.clone());
+                        }
+                        t.saw_post_edit_verify = false;
+                        t.saw_verify_ui_after_edit = false;
+                    }
+                    let _ = self.emit_event(
+                        run_id,
+                        "file_changed",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!(
+                            "Updated file: {} (+{} / -{})",
+                            prop.relative_path, prop.added_lines, prop.removed_lines
+                        ),
+                        snap_id.as_deref(),
+                        json!({
+                            "path": prop.relative_path,
+                            "unified_diff": prop.unified_diff,
+                            "added_lines": prop.added_lines,
+                            "removed_lines": prop.removed_lines,
+                            "content": new_c,
+                            "snapshot_id": snap_id,
+                        }),
+                    );
+                    (format!("Patch applied ({path}, sha256={new_sha})"), snap_id, Some(post_map))
+                }
+                "revert_patch" => {
+                    let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+                    let before = args.get("agent_before").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("agent_before is required"))?;
+                    let after = args.get("agent_after").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("agent_after is required"))?;
+                    let sha = revert_patch_preserving_user_edits(workspace_root, path, before, after)?;
+                    if let Ok((restored, _, _)) = crate::tools::read_workspace_file_full(workspace_root, path) {
+                        let _ = self.emit_event(
+                            run_id,
+                            "file_changed",
+                            Some(bot_name),
+                            Some(tc_id),
+                            &format!("Reverted patch: {path}"),
+                            None,
+                            json!({ "path": path, "content": restored }),
+                        );
+                    }
+                    (format!("Patch safely reverted ({path}, sha256={sha})"), None, None)
+                }
+                "delete_file" => {
+                    let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?;
+                    let snap_id = record_pre_edit_snapshot(
+                        &self.db,
+                        Some(run_id),
+                        None,
+                        None,
+                        workspace_root,
+                        path,
+                    )
+                    .ok();
+                    let rel = delete_workspace_file(workspace_root, path)?;
+                    if let Ok(mut tm) = self.run_telemetry.lock() {
+                        let t = tm.entry(run_id.to_string()).or_default();
+                        if !t.changed_files.contains(&rel) {
+                            t.changed_files.push(rel.clone());
+                        }
+                        t.saw_post_edit_verify = false;
+                        t.saw_verify_ui_after_edit = false;
+                    }
+                    let _ = self.emit_event(
+                        run_id,
+                        "file_deleted",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Deleted file: {rel}"),
+                        snap_id.as_deref(),
+                        json!({ "path": rel, "snapshot_id": snap_id }),
+                    );
+                    (format!("Deleted file: {rel}"), snap_id, None)
+                }
+                "git_inspect" => {
+                    let sub = args.get("subcommand").and_then(|v| v.as_str()).unwrap_or("status");
+                    let out = git_inspect(workspace_root, sub).await?;
+                    (out, None, None)
+                }
+                "workspace_diagnostics" => {
+                    let res = crate::devtools::run_workspace_diagnostics(
+                        workspace_root,
+                        args,
+                        cancel_rx,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "code_outline" => {
+                    let path = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("path is required"))?;
+                    let max_symbols = args
+                        .get("max_symbols")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(150) as usize;
+                    let res = crate::devtools::extract_code_outline(
+                        workspace_root,
+                        path,
+                        max_symbols,
+                    )?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "dev_server_manage" => {
+                    let ws_errs = self.workspace_errors.clone();
+                    let error_cb: crate::devtools::PreviewErrorCallback =
+                        Arc::new(move |ws: &str, cmd: &str, line: &str| {
+                            if let Ok(mut map) = ws_errs.lock() {
+                                let q = map.entry(ws.to_string()).or_default();
+                                q.push_back(WorkspaceErrorEntry {
+                                    source: "preview".into(),
+                                    command: cmd.into(),
+                                    message: line.chars().take(1200).collect(),
+                                    timestamp: Utc::now().to_rfc3339(),
+                                });
+                                while q.len() > 25 {
+                                    q.pop_front();
+                                }
+                            }
+                        });
+                    let res = crate::devtools::run_dev_server_manage(
+                        &self.preview,
+                        workspace_root,
+                        args,
+                        Some(error_cb),
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "local_http_probe" => {
+                    let ws_opt = if workspace_root.exists() {
+                        Some(workspace_root)
+                    } else {
+                        None
+                    };
+                    let res = crate::devtools::run_local_http_probe(
+                        &self.db,
+                        ws_opt,
+                        args,
+                        true,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "db_inspect_query" => {
+                    let ws_opt = if workspace_root.exists() {
+                        Some(workspace_root)
+                    } else {
+                        None
+                    };
+                    let res = crate::devtools::run_db_inspect_query(
+                        &self.db,
+                        ws_opt,
+                        args,
+                        true,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "env_audit" => {
+                    let include_locations = args
+                        .get("include_locations")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let max_files = args
+                        .get("max_files")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1000) as usize;
+                    let res = crate::devtools::run_env_audit(
+                        &self.db,
+                        workspace_root,
+                        include_locations,
+                        max_files,
+                    )?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "audit_packages" => {
+                    let run_online = args
+                        .get("run_online_audit")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let max_manifests = args
+                        .get("max_manifests")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(20) as usize;
+                    let res = crate::devtools::run_audit_packages(
+                        workspace_root,
+                        run_online,
+                        max_manifests,
+                        cancel_rx,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "ask_user_choice" => {
+                    self.await_user_choice(run_id, tc_id, bot_name, args, cancel_rx)
+                        .await?
+                }
+                "process_document" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("extract");
+                    if action == "extract" {
+                        let rel = args
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("path is required"))?;
+                        let abs = resolve_within_workspace(workspace_root, rel)?;
+                        let bytes = std::fs::read(&abs)?;
+                        let extract_to = args.get("extract_zip_to").and_then(|v| v.as_str());
+                        let parsed = crate::files_engine::extract_document_bytes(
+                            rel,
+                            &bytes,
+                            Some(workspace_root),
+                            extract_to,
+                        )?;
+                        (serde_json::to_string_pretty(&parsed)?, None, None)
+                    } else {
+                        let out_path = args
+                            .get("output_path")
+                            .or_else(|| args.get("path"))
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| anyhow!("output_path is required"))?;
+                        let kind = match action {
+                            "generate_xlsx" => "xlsx",
+                            "generate_docx" => "docx",
+                            "generate_pdf" => "pdf",
+                            other => return Err(anyhow!("Unsupported process_document action: {other}")),
+                        };
+                        let (rel_saved, bytes_len) = crate::files_engine::write_generated_document(
+                            workspace_root,
+                            out_path,
+                            kind,
+                            args,
+                        )?;
+                        crate::checkpoints::record_runtime_write(
+                            workspace_root,
+                            &workspace_root.join(&rel_saved),
+                        );
+                        if let Ok(mut tm) = self.run_telemetry.lock() {
+                            let t = tm.entry(run_id.to_string()).or_default();
+                            if !t.changed_files.contains(&rel_saved) {
+                                t.changed_files.push(rel_saved.clone());
+                            }
+                        }
+                        (
+                            json!({ "ok": true, "path": rel_saved, "bytes": bytes_len, "kind": kind })
+                                .to_string(),
+                            None,
+                            None,
+                        )
+                    }
+                }
+                "terminal_exec" => {
+                    let exe_str = args.get("executable").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let args_vec: Vec<String> = args
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default();
+                    let cmd_preview = format!("{} {}", exe_str, args_vec.join(" ")).trim().to_string();
+                    let spec = TerminalRunSpec {
+                        executable: exe_str.clone(),
+                        args: args_vec.clone(),
+                        cwd_relative: args.get("cwd").and_then(|v| v.as_str()).map(String::from),
+                        timeout_ms: args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000),
+                        env: BTreeMap::new(),
+                    };
+                    let res = run_terminal_command(workspace_root, spec, cancel_rx).await?;
+                    let ws_str = workspace_root.to_string_lossy().to_string();
+                    let looks_like_test = args_vec.iter().any(|a| {
+                        let l = a.to_ascii_lowercase();
+                        l == "test" || l == "check" || l == "vitest" || l == "jest" || l == "pytest"
+                    }) || matches!(exe_str.to_ascii_lowercase().as_str(), "pytest" | "vitest" | "tsc");
+                    let term_ok = res.exit_code == Some(0) && !res.canceled && !res.timed_out;
+                    if term_ok {
+                        if let Ok(mut tm) = self.run_telemetry.lock() {
+                            let t = tm.entry(run_id.to_string()).or_default();
+                            t.saw_post_edit_verify = true;
+                        }
+                    }
+                    if looks_like_test {
+                        if let Ok(mut tm) = self.run_telemetry.lock() {
+                            let t = tm.entry(run_id.to_string()).or_default();
+                            t.last_test = Some(format!(
+                                "`{}` -> exit={:?}, ok={}",
+                                cmd_preview, res.exit_code, term_ok
+                            ));
+                        }
+                    }
+                    if !term_ok {
+                        let tail = res.full_log.chars().rev().take(600).collect::<String>().chars().rev().collect::<String>();
+                        self.record_workspace_error(Some(&ws_str), "terminal", &cmd_preview, &tail);
+                    }
+                    let aid = store_text_artifact(&self.db, Some(run_id), "terminal_log", "Terminal Output", &res.full_log)?;
+                    (serde_json::to_string(&res)?, Some(aid), None)
+                }
+                "web_search" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let verify = args.get("verify_pages").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let tavily = std::env::var("TAVILY_API_KEY").ok();
+                    let res = search_and_verify(q, tavily.as_deref(), verify).await?;
+                    let cits: Vec<Value> = res
+                        .citations
+                        .iter()
+                        .filter_map(|c| serde_json::to_value(c).ok())
+                        .collect();
+                    self.record_citations(run_id, &cits);
+                    let _ = self.emit_event(
+                        run_id,
+                        "web_search_results",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Searched '{}' ({} site(s))", q, cits.len()),
+                        None,
+                        json!({
+                            "query": q,
+                            "citations": cits,
+                            "missing_evidence_note": res.missing_evidence_note,
+                        }),
+                    );
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "free_api_search" => {
+                    let q = args.get("query").and_then(|v| v.as_str());
+                    let cat = args.get("category").and_then(|v| v.as_str());
+                    let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+                    let (total, categories, items) = search_free_apis(q, cat, lim);
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "matched_total": total,
+                            "category_count": categories.len(),
+                            "results": items,
+                        }))?,
+                        None,
+                        None,
+                    )
+                }
+                "free_api_request" => {
+                    let url = args.get("url").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("url is required"))?;
+                    let method = args.get("method").and_then(|v| v.as_str());
+                    let qp: Option<BTreeMap<String, String>> = args
+                        .get("query_params")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let hs: Option<BTreeMap<String, String>> = args
+                        .get("headers")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let jb = args.get("json_body");
+                    let res = call_public_api(url, method, qp.as_ref(), hs.as_ref(), jb).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "computer_use" => {
+                    if let Some(raw_actions) = args.get("actions").and_then(|v| v.as_array()) {
+                        if raw_actions.is_empty() {
+                            return Err(anyhow!("computer_use actions array must not be empty"));
+                        }
+                        let (provider_id, run_profile_id) = self
+                            .run_telemetry
+                            .lock()
+                            .ok()
+                            .and_then(|mut m| {
+                                let t = m.entry(run_id.to_string()).or_default();
+                                t.saw_computer_use = true;
+                                Some((t.provider_id.clone(), t.browser_profile_id.clone()))
+                            })
+                            .unwrap_or_default();
+                        let mut cu_args = args.clone();
+                        let cu_isolated = cu_args
+                            .get("isolated")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let cu_has_pid = cu_args
+                            .get("profile_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let cu_has_dir = cu_args
+                            .get("profile_dir")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !cu_isolated && !cu_has_pid && !cu_has_dir {
+                            if let Some(ref pid) = run_profile_id {
+                                if let Some(obj) = cu_args.as_object_mut() {
+                                    obj.insert("profile_id".into(), json!(pid));
+                                    if let Ok(profiles) = browser_cdp::list_browser_profiles(&self.db) {
+                                        if let Some(prof) = profiles
+                                            .into_iter()
+                                            .find(|p| p.id == *pid || p.name.eq_ignore_ascii_case(pid))
+                                        {
+                                            obj.insert("profile_dir".into(), json!(prof.user_data_dir));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let total_steps = raw_actions.len();
+                        let stop_on_error = cu_args
+                            .get("stop_on_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let mut all_steps: Vec<crate::computer_use::BatchStepResult> = Vec::new();
+                        let mut batch_hits = 0u64;
+                        let mut batch_misses = 0u64;
+                        let mut batch_invalidations = 0u64;
+                        let mut stopped_on_error = false;
+                        let mut batch_ok = true;
+                        let mut segment: Vec<Value> = Vec::new();
+                        let mut step_offset = 0usize;
+
+                        for (idx, step) in raw_actions.iter().enumerate() {
+                            let act = step
+                                .get("action")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            if act == "handover" {
+                                if !segment.is_empty() {
+                                    let mut seg_args = cu_args.clone();
+                                    if let Some(obj) = seg_args.as_object_mut() {
+                                        obj.insert("actions".into(), json!(segment));
+                                    }
+                                    let seg_out = self.desktop.execute_batch(&seg_args).await?;
+                                    batch_hits += seg_out.batch_cache_hits;
+                                    batch_misses += seg_out.batch_cache_misses;
+                                    batch_invalidations += seg_out.batch_cache_invalidations;
+                                    for mut s in seg_out.steps {
+                                        s.index += step_offset;
+                                        all_steps.push(s);
+                                    }
+                                    step_offset += segment.len();
+                                    segment.clear();
+                                    if !seg_out.ok {
+                                        batch_ok = false;
+                                        if stop_on_error {
+                                            stopped_on_error = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let reason = step
+                                    .get("reason")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Login, 2FA, or CAPTCHA verification required");
+                                let url = step.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                let challenge = step
+                                    .get("challenge")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(reason);
+                                self.await_browser_handover(
+                                    run_id,
+                                    bot_name,
+                                    reason,
+                                    url,
+                                    challenge,
+                                    cancel_rx.clone(),
+                                )
+                                .await?;
+                                all_steps.push(crate::computer_use::BatchStepResult {
+                                    index: idx,
+                                    action: "handover".into(),
+                                    ok: true,
+                                    summary: format!("Handover resumed: {reason}"),
+                                    verified_text: None,
+                                    verification_ok: Some(true),
+                                    error: None,
+                                });
+                                step_offset = idx + 1;
+                            } else {
+                                segment.push(step.clone());
+                            }
+                        }
+
+                        if !stopped_on_error && !segment.is_empty() {
+                            let mut seg_args = cu_args.clone();
+                            if let Some(obj) = seg_args.as_object_mut() {
+                                obj.insert("actions".into(), json!(segment));
+                            }
+                            let _ = self.desktop.set_phase(
+                                "executing",
+                                "blue",
+                                &format!("{bot_name} · batch ({total_steps} steps)"),
+                                Some(bot_name),
+                            );
+                            let seg_out = self.desktop.execute_batch(&seg_args).await?;
+                            batch_hits += seg_out.batch_cache_hits;
+                            batch_misses += seg_out.batch_cache_misses;
+                            batch_invalidations += seg_out.batch_cache_invalidations;
+                            if !seg_out.ok {
+                                batch_ok = false;
+                                stopped_on_error = seg_out.stopped_on_error;
+                            }
+                            for mut s in seg_out.steps {
+                                s.index += step_offset;
+                                all_steps.push(s);
+                            }
+                        }
+
+                        let st = self.desktop.get_state();
+                        let uia_cache = self.desktop.uia_cache_stats();
+                        let mut frame_artifact_id: Option<String> = None;
+                        let mut visual_analysis: Option<String> = None;
+                        if let Some(ref data_url) = st.screenshot_data_url {
+                            let b64_opt = data_url
+                                .split_once(";base64,")
+                                .map(|(_, b)| b)
+                                .or_else(|| data_url.strip_prefix("data:image/png;base64,"));
+                            if let Some(b64_raw) = b64_opt {
+                                use base64::Engine as _;
+                                if let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(b64_raw) {
+                                    let active_url_opt = if st.active_url.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(st.active_url.as_str())
+                                    };
+                                    frame_artifact_id = self.record_action_frame(
+                                        run_id,
+                                        bot_name,
+                                        active_url_opt,
+                                        &format!("computer_use:batch({total_steps})"),
+                                        Some(st.screen_cursor_x),
+                                        Some(st.screen_cursor_y),
+                                        &png_bytes,
+                                    );
+                                }
+                            }
+                            let explicit_skip_vision = cu_args
+                                .get("skip_vision")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                                || cu_args
+                                    .get("skip_screenshot")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                            let verified_text_ok = st.verification_ok == Some(true)
+                                && st.verified_text.as_deref().is_some_and(|t| !t.trim().is_empty());
+                            if !explicit_skip_vision
+                                && !verified_text_ok
+                                && (provider_id == "gemini_studio" || crate::google_auth::has_cloud_or_google_auth(&self.db))
+                            {
+                                if let Ok(Ok(desc)) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(12),
+                                    explain_images_with_vision_model(
+                                        &self.db,
+                                        &[("computer_screen.png".to_string(), data_url.clone())],
+                                        "Describe the active window, focused UI control, readable text, and outcome after the computer_use batch. Be brief and factual.",
+                                    ),
+                                )
+                                .await
+                                {
+                                    visual_analysis = Some(desc);
+                                }
+                            }
+                        }
+                        let _ = self.emit_event(
+                            run_id,
+                            "computer_updated",
+                            Some(bot_name),
+                            Some(tc_id),
+                            &format!("Completed computer_use batch ({}/{})", all_steps.len(), total_steps),
+                            frame_artifact_id.as_deref(),
+                            json!({
+                                "mode": st.mode,
+                                "active": st.active,
+                                "phase": st.phase,
+                                "glow_mode": st.glow_mode,
+                                "desktop_name": st.desktop_name,
+                                "visible_in_ui": st.visible_in_ui,
+                                "window_title": st.active_window_title,
+                                "url": st.active_url,
+                                "cursor_x": st.cursor_x,
+                                "cursor_y": st.cursor_y,
+                                "screen_cursor_x": st.screen_cursor_x,
+                                "screen_cursor_y": st.screen_cursor_y,
+                                "cursor_action": st.cursor_action,
+                                "action_badge": st.action_badge,
+                                "active_bot_name": st.active_bot_name,
+                                "verified_text": st.verified_text,
+                                "verification_ok": st.verification_ok,
+                                "frame_artifact_id": frame_artifact_id,
+                                "batch_steps": all_steps.len(),
+                            }),
+                        );
+                        let page_hint = format!(
+                            "{} {}",
+                            st.active_window_title,
+                            st.verified_text.as_deref().unwrap_or("")
+                        );
+                        if let Some(challenge) = browser_cdp::detect_handover_needed(
+                            &st.active_url,
+                            &page_hint,
+                            false,
+                            false,
+                        ) {
+                            self.await_browser_handover(
+                                run_id,
+                                bot_name,
+                                &challenge.reason,
+                                &challenge.url,
+                                &challenge.message,
+                                cancel_rx,
+                            )
+                            .await?;
+                        }
+                        let mut final_state_json = serde_json::to_value(&st)?;
+                        if let Some(map) = final_state_json.as_object_mut() {
+                            map.insert("has_screenshot".into(), json!(st.screenshot_data_url.is_some()));
+                            map.remove("screenshot_data_url");
+                        }
+                        let payload = json!({
+                            "ok": batch_ok,
+                            "total_steps": total_steps,
+                            "completed_steps": all_steps.len(),
+                            "stopped_on_error": stopped_on_error,
+                            "steps": all_steps,
+                            "uia_cache": uia_cache,
+                            "batch_cache_hits": batch_hits,
+                            "batch_cache_misses": batch_misses,
+                            "batch_cache_invalidations": batch_invalidations,
+                            "frame_artifact_id": frame_artifact_id,
+                            "visual_analysis": visual_analysis,
+                            "final_state": final_state_json,
+                        });
+                        (serde_json::to_string_pretty(&payload)?, frame_artifact_id, None)
+                    } else if args.get("action").and_then(|v| v.as_str()).unwrap_or("action") == "handover" {
+                        let reason = args
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Login, 2FA, or CAPTCHA verification required");
+                        let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        let challenge = args
+                            .get("challenge")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(reason);
+                        self.await_browser_handover(
+                            run_id,
+                            bot_name,
+                            reason,
+                            url,
+                            challenge,
+                            cancel_rx,
+                        )
+                        .await?;
+                        (
+                            json!({
+                                "ok": true,
+                                "action": "handover",
+                                "resumed": true,
+                                "reason": reason
+                            })
+                            .to_string(),
+                            None,
+                            None,
+                        )
+                    } else {
+                        let action_name = args.get("action").and_then(|v| v.as_str()).unwrap_or("action");
+                        let (provider_id, run_profile_id) = self
+                            .run_telemetry
+                            .lock()
+                            .ok()
+                            .and_then(|mut m| {
+                                let t = m.entry(run_id.to_string()).or_default();
+                                t.saw_computer_use = true;
+                                Some((t.provider_id.clone(), t.browser_profile_id.clone()))
+                            })
+                            .unwrap_or_default();
+                        let mut cu_args = args.clone();
+                        let cu_isolated = cu_args
+                            .get("isolated")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let cu_has_pid = cu_args
+                            .get("profile_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        let cu_has_dir = cu_args
+                            .get("profile_dir")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !cu_isolated && !cu_has_pid && !cu_has_dir {
+                            if let Some(ref pid) = run_profile_id {
+                                if let Some(obj) = cu_args.as_object_mut() {
+                                    obj.insert("profile_id".into(), json!(pid));
+                                    if let Ok(profiles) = browser_cdp::list_browser_profiles(&self.db) {
+                                        if let Some(prof) = profiles
+                                            .into_iter()
+                                            .find(|p| p.id == *pid || p.name.eq_ignore_ascii_case(pid))
+                                        {
+                                            obj.insert("profile_dir".into(), json!(prof.user_data_dir));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if action_name == "close" {
+                            let _ = self.desktop.set_phase("idle", "none", "Closing desktop overlay", Some(bot_name));
+                        } else {
+                            let req_phase = cu_args
+                                .get("phase")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty());
+                            let pre_phase = match req_phase.as_deref() {
+                                Some(p) => p,
+                                None => "executing",
+                            };
+                            let pre_glow = if matches!(pre_phase, "idle" | "done" | "error") {
+                                "none"
+                            } else {
+                                "blue"
+                            };
+                            let _ = self.desktop.set_phase(
+                                pre_phase,
+                                pre_glow,
+                                &format!("{bot_name} · {action_name}"),
+                                Some(bot_name),
+                            );
+                        }
+                        let st = self.desktop.execute_action(&cu_args).await?;
+                        let mut visual_analysis: Option<String> = None;
+                        let mut frame_artifact_id: Option<String> = None;
+                        if let Some(ref data_url) = st.screenshot_data_url {
+                            let b64_opt = data_url
+                                .split_once(";base64,")
+                                .map(|(_, b)| b)
+                                .or_else(|| data_url.strip_prefix("data:image/png;base64,"));
+                            if let Some(b64_raw) = b64_opt {
+                                use base64::Engine as _;
+                                if let Ok(png_bytes) = base64::engine::general_purpose::STANDARD.decode(b64_raw) {
+                                    let active_url_opt = if st.active_url.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(st.active_url.as_str())
+                                    };
+                                    frame_artifact_id = self.record_action_frame(
+                                        run_id,
+                                        bot_name,
+                                        active_url_opt,
+                                        &format!("computer_use:{action_name}"),
+                                        Some(st.screen_cursor_x),
+                                        Some(st.screen_cursor_y),
+                                        &png_bytes,
+                                    );
+                                }
+                            }
+                            let explicit_skip_vision = cu_args
+                                .get("skip_vision")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                                || cu_args
+                                    .get("skip_screenshot")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                            let verified_text_ok = st.verification_ok == Some(true)
+                                && st.verified_text.as_deref().is_some_and(|t| !t.trim().is_empty());
+                            let has_rich_accessibility = st.mode == "browser"
+                                && st.accessibility_summary.trim().len() >= 80;
+                            let wants_vision = !explicit_skip_vision
+                                && match action_name {
+                                    "capture_screen" | "snapshot" | "launch_app" | "open_url" | "search_web" => true,
+                                    "type_text" | "set_text" => !verified_text_ok && !has_rich_accessibility,
+                                    "attach_window" | "click" | "double_click" => {
+                                        !verified_text_ok && !has_rich_accessibility
+                                    }
+                                    _ => false,
+                                };
+                            if wants_vision
+                                && (provider_id == "gemini_studio" || crate::google_auth::has_cloud_or_google_auth(&self.db))
+                            {
+                                if let Ok(Ok(desc)) = tokio::time::timeout(
+                                    std::time::Duration::from_secs(12),
+                                    explain_images_with_vision_model(
+                                        &self.db,
+                                        &[("computer_screen.png".to_string(), data_url.clone())],
+                                        &format!(
+                                            "Describe the active window, focused UI control, readable text inside editor/boxes, and clickable controls after action '{}'. Be brief and factual.",
+                                            action_name
+                                        ),
+                                    ),
+                                )
+                                .await
+                                {
+                                    visual_analysis = Some(desc);
+                                }
+                            }
+                        }
+                        let _ = self.emit_event(
+                            run_id,
+                            "computer_updated",
+                            Some(bot_name),
+                            Some(tc_id),
+                            &st.recent_actions.last().cloned().unwrap_or_else(|| "Bot desktop updated".into()),
+                            frame_artifact_id.as_deref(),
+                            json!({
+                                "mode": st.mode,
+                                "active": st.active,
+                                "phase": st.phase,
+                                "glow_mode": st.glow_mode,
+                                "desktop_name": st.desktop_name,
+                                "visible_in_ui": st.visible_in_ui,
+                                "window_title": st.active_window_title,
+                                "url": st.active_url,
+                                "cursor_x": st.cursor_x,
+                                "cursor_y": st.cursor_y,
+                                "screen_cursor_x": st.screen_cursor_x,
+                                "screen_cursor_y": st.screen_cursor_y,
+                                "mon_x": st.mon_x,
+                                "mon_y": st.mon_y,
+                                "mon_width": st.mon_width,
+                                "mon_height": st.mon_height,
+                                "mon_scale": st.mon_scale,
+                                "cursor_action": st.cursor_action,
+                                "action_badge": st.action_badge,
+                                "active_bot_name": st.active_bot_name,
+                                "verified_text": st.verified_text,
+                                "verification_ok": st.verification_ok,
+                                "frame_artifact_id": frame_artifact_id,
+                            }),
+                        );
+                        let page_hint = format!(
+                            "{} {}",
+                            st.active_window_title,
+                            st.verified_text.as_deref().unwrap_or("")
+                        );
+                        if let Some(challenge) = browser_cdp::detect_handover_needed(
+                            &st.active_url,
+                            &page_hint,
+                            false,
+                            false,
+                        ) {
+                            self.await_browser_handover(
+                                run_id,
+                                bot_name,
+                                &challenge.reason,
+                                &challenge.url,
+                                &challenge.message,
+                                cancel_rx,
+                            )
+                            .await?;
+                        }
+                        let mut concise = serde_json::to_value(&st)?;
+                        if let Some(map) = concise.as_object_mut() {
+                            map.insert("has_screenshot".into(), json!(st.screenshot_data_url.is_some()));
+                            map.remove("screenshot_data_url");
+                            if let Some(fid) = &frame_artifact_id {
+                                map.insert("frame_artifact_id".into(), json!(fid));
+                            }
+                            if let Some(va) = visual_analysis {
+                                map.insert("visual_analysis".into(), json!(va));
+                            }
+                        }
+                        (serde_json::to_string_pretty(&concise)?, frame_artifact_id, None)
+                    }
+                }
+                "browser_run" => {
+                    let steps: Vec<BrowserStepAction> = serde_json::from_value(
+                        args.get("steps").cloned().unwrap_or(json!([])),
+                    )?;
+                    let origins: Vec<String> = serde_json::from_value(
+                        args.get("allowed_origins").cloned().unwrap_or(json!([])),
+                    )?;
+                    let explicit_headless = args.get("headless").and_then(|v| v.as_bool());
+                    let confirmed = args.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let run_default_pid = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(run_id).and_then(|t| t.browser_profile_id.clone()));
+                    let explicit_profile_dir = args
+                        .get("profile_dir")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let requested_pid = args
+                        .get("profile_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or(run_default_pid);
+                    let resolved_profile = browser_cdp::resolve_browser_run_profile_target(
+                        &self.db,
+                        &self.browser_cdp,
+                        requested_pid.as_deref(),
+                        explicit_profile_dir.as_deref(),
+                    )
+                    .await;
+                    let explicit_cdp_url = args
+                        .get("cdp_url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or(resolved_profile.cdp_url);
+                    let worker_path = crate::browser::default_worker_script(&self.runtime_dir);
+                    let art_dir = std::env::temp_dir()
+                        .join("geminibots-browser")
+                        .join(run_id)
+                        .to_string_lossy()
+                        .to_string();
+                    let report = run_isolated_browser_session(
+                        &worker_path,
+                        BrowserRunRequest {
+                            context_id: format!("ctx_{tc_id}"),
+                            allowed_origins: origins,
+                            steps,
+                            artifact_dir: art_dir,
+                            headless: explicit_headless,
+                            profile_dir: if explicit_cdp_url.is_some() {
+                                None
+                            } else {
+                                resolved_profile.profile_dir
+                            },
+                            profile_id: resolved_profile.profile_id,
+                            cdp_url: explicit_cdp_url,
+                            viewport: args.get("viewport").cloned(),
+                            confirmed,
+                        },
+                    )
+                    .await?;
+                    let ws_str = workspace_root.to_string_lossy().to_string();
+                    for err_line in report.console_errors.iter().chain(report.network_failures.iter()) {
+                        self.record_workspace_error(
+                            Some(&ws_str),
+                            "browser",
+                            &report.final_url,
+                            &err_line.to_string(),
+                        );
+                    }
+                    if report.ok {
+                        if let Ok(mut tm) = self.run_telemetry.lock() {
+                            let t = tm.entry(run_id.to_string()).or_default();
+                            t.saw_post_edit_verify = true;
+                        }
+                    }
+                    let mut last_frame_id: Option<String> = None;
+                    let shot_list: Vec<String> = if !report.screenshot_paths.is_empty() {
+                        report.screenshot_paths.clone()
+                    } else {
+                        report.screenshot_path.iter().cloned().collect()
+                    };
+                    for shot_path in &shot_list {
+                        if let Ok(bytes) = std::fs::read(shot_path) {
+                            if let Some(fid) = self.record_action_frame(
+                                run_id,
+                                bot_name,
+                                Some(&report.final_url),
+                                "browser_run:screenshot",
+                                None,
+                                None,
+                                &bytes,
+                            ) {
+                                last_frame_id = Some(fid);
+                            }
+                        }
+                    }
+                    (serde_json::to_string_pretty(&report)?, last_frame_id, None)
+                }
+                "verify_ui" => {
+                    let url_opt = args.get("url").and_then(|v| v.as_str());
+                    let run_default_pid = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(run_id).and_then(|t| t.browser_profile_id.clone()));
+                    let profile_opt = args
+                        .get("profile_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .or(run_default_pid);
+                    let confirmed = args.get("confirmed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut verify = browser_cdp::run_verify_ui(
+                        &self.db,
+                        &self.browser_cdp,
+                        url_opt,
+                        profile_opt.as_deref(),
+                        confirmed,
+                    )
+                    .await?;
+                    if let Ok(mut tm) = self.run_telemetry.lock() {
+                        let t = tm.entry(run_id.to_string()).or_default();
+                        t.saw_post_edit_verify = true;
+                        t.saw_verify_ui_after_edit = true;
+                    }
+                    let ws_str = workspace_root.to_string_lossy().to_string();
+                    for ce in &verify.console_errors {
+                        self.record_workspace_error(
+                            Some(&ws_str),
+                            "browser_verify",
+                            &verify.url,
+                            &format!("[{}] {}", ce.level, ce.text),
+                        );
+                    }
+                    for nf in &verify.network_failures {
+                        self.record_workspace_error(
+                            Some(&ws_str),
+                            "browser_verify_net",
+                            &verify.url,
+                            &format!("{} {} status={:?} ({})", nf.method, nf.url, nf.status, nf.reason),
+                        );
+                    }
+                    let mut frame_art: Option<String> = None;
+                    if let Some(ref data_url) = verify.screenshot_data_url {
+                        let raw_b64 = data_url
+                            .split_once(";base64,")
+                            .map(|(_, b)| b)
+                            .or_else(|| data_url.strip_prefix("data:image/png;base64,"))
+                            .unwrap_or(data_url.as_str());
+                        use base64::Engine as _;
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw_b64) {
+                            frame_art = self.record_action_frame(
+                                run_id,
+                                bot_name,
+                                Some(&verify.url),
+                                "verify_ui:screenshot",
+                                None,
+                                None,
+                                &bytes,
+                            );
+                        }
+                    }
+                    verify.screenshot_data_url = None;
+                    let mut out_val = serde_json::to_value(&verify)?;
+                    if let Some(obj) = out_val.as_object_mut() {
+                        obj.insert("artifact_id".into(), json!(frame_art));
+                    }
+                    let _ = self.emit_event(
+                        run_id,
+                        "browser_verify_result",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!(
+                            "UI verify {}: ok={}, console_errs={}, net_errs={}",
+                            verify.url,
+                            verify.ok,
+                            verify.console_errors.len(),
+                            verify.network_failures.len()
+                        ),
+                        frame_art.as_deref(),
+                        out_val.clone(),
+                    );
+                    (serde_json::to_string_pretty(&out_val)?, frame_art, None)
+                }
+                "search_skills" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).clamp(1, 20) as usize;
+                    let skills = scan_skills(&self.db, Some(workspace_root), &self.global_skills_dir)?;
+                    let matched = search_skills_ranked(&skills, q, limit);
+                    let items: Vec<Value> = matched
+                        .into_iter()
+                        .map(|s| json!({ "name": s.name, "description": s.description, "scope": s.source_scope }))
+                        .collect();
+                    (serde_json::to_string_pretty(&items)?, None, None)
+                }
+                "load_skill" => {
+                    let raw_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = raw_name.trim().trim_start_matches('@');
+                    let skills = scan_skills(&self.db, Some(workspace_root), &self.global_skills_dir)?;
+                    let target = skills
+                        .into_iter()
+                        .find(|s| s.active_winner && (s.name.eq_ignore_ascii_case(name) || s.id.eq_ignore_ascii_case(name)))
+                        .ok_or_else(|| anyhow!("Skill not found: {raw_name}"))?;
+                    let detail = load_skill_detail(Path::new(&target.source_path))?;
+                    self.record_loaded_skill(run_id, &target.name, detail.instructions_markdown.len());
+                    let _ = self.emit_event(
+                        run_id,
+                        "skills_loaded",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Loaded skill: {}", target.name),
+                        None,
+                        json!({
+                            "skills": [target.name],
+                            "skills_bytes": detail.instructions_markdown.len(),
+                            "bytes": detail.instructions_markdown.len(),
+                            "on_demand": true
+                        }),
+                    );
+                    (serde_json::to_string_pretty(&detail)?, None, None)
+                }
+                "mcp_list_tools" => {
+                    let target = args
+                        .get("server_name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let query = args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let reconnect = args
+                        .get("reconnect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    let records = if let Some(srv) = target {
+                        match find_mcp_record(&self.db, srv)? {
+                            Some(rec) => vec![rec],
+                            None => return Err(anyhow!("MCP server not found: {srv}")),
+                        }
+                    } else {
+                        load_mcp_records(&self.db, true)?
+                    };
+
+                    let mut out_servers = Vec::new();
+                    for rec in records {
+                        let snap_res = if reconnect {
+                            self.mcp.reconnect_server(Some(&self.db), &rec, 12_000).await
+                        } else {
+                            self.mcp.ensure_connected(Some(&self.db), &rec, 12_000).await
+                        };
+                        match snap_res {
+                            Ok(snap) => {
+                                let filtered_tools: Vec<Value> = snap
+                                    .tools
+                                    .iter()
+                                    .filter(|t| {
+                                        if let Some(ref q) = query {
+                                            t.name.to_ascii_lowercase().contains(q)
+                                                || t.description
+                                                    .as_deref()
+                                                    .unwrap_or("")
+                                                    .to_ascii_lowercase()
+                                                    .contains(q)
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                    .take(60)
+                                    .map(|t| {
+                                        json!({
+                                            "name": t.name,
+                                            "description": t.description,
+                                            "inputSchema": t.input_schema,
+                                        })
+                                    })
+                                    .collect();
+                                out_servers.push(json!({
+                                    "id": rec.id,
+                                    "name": rec.name,
+                                    "transport": rec.transport,
+                                    "enabled": rec.enabled,
+                                    "connected": snap.connected,
+                                    "status": snap.status,
+                                    "total_tools": snap.tools_count,
+                                    "tools": filtered_tools,
+                                }));
+                            }
+                            Err(err) => {
+                                out_servers.push(json!({
+                                    "id": rec.id,
+                                    "name": rec.name,
+                                    "transport": rec.transport,
+                                    "enabled": rec.enabled,
+                                    "connected": false,
+                                    "status": format!("Error: {err}"),
+                                    "error": err.to_string(),
+                                    "tools": [],
+                                }));
+                            }
+                        }
+                    }
+                    (
+                        serde_json::to_string_pretty(&json!({ "servers": out_servers }))?,
+                        None,
+                        None,
+                    )
+                }
+                "mcp_call" => {
+                    let srv_name = args.get("server_name").and_then(|v| v.as_str()).unwrap_or("");
+                    let mcp_tool = args.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
+                    let mcp_args = args.get("arguments").cloned().unwrap_or(json!({}));
+                    let record = find_mcp_record(&self.db, srv_name)?
+                        .ok_or_else(|| anyhow!("MCP server not found: '{srv_name}'. Call mcp_list_tools to see configured server names."))?;
+                    let res = self
+                        .mcp
+                        .call_tool(Some(&self.db), &record, mcp_tool, mcp_args, 45_000)
+                        .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "update_plan" => {
+                    let steps = args.get("steps").cloned().unwrap_or(json!([]));
+                    {
+                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        conn.execute(
+                            "INSERT INTO run_plans(run_id, steps_json, updated_at) VALUES (?1,?2,?3)
+                             ON CONFLICT(run_id) DO UPDATE SET steps_json=excluded.steps_json, updated_at=excluded.updated_at",
+                            params![run_id, steps.to_string(), Utc::now().to_rfc3339()],
+                        )?;
+                    }
+                    let _ = self.emit_event(
+                        run_id,
+                        "plan_updated",
+                        Some(bot_name),
+                        Some(tc_id),
+                        "Execution plan updated",
+                        None,
+                        json!({ "steps": steps }),
+                    );
+                    (json!({ "ok": true, "steps": steps }).to_string(), None, None)
+                }
+                "memory_save" => {
+                    let scope_raw = args.get("scope").and_then(|v| v.as_str()).unwrap_or("workspace");
+                    let scope = if scope_raw == "global" {
+                        "global".to_string()
+                    } else {
+                        format!("workspace:{}", workspace_root.to_string_lossy())
+                    };
+                    let key = args.get("key").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("key is required"))?;
+                    let value = args.get("value").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("value is required"))?;
+                    let mem_id = format!("mem_{}", uuid::Uuid::new_v4().simple());
+                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                    conn.execute(
+                        "INSERT INTO project_memory(id, scope, key, value, updated_at) VALUES (?1,?2,?3,?4,?5)
+                         ON CONFLICT(scope, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, id=COALESCE(project_memory.id, excluded.id)",
+                        params![mem_id, scope, key, value, Utc::now().to_rfc3339()],
+                    )?;
+                    (format!("Saved memory: [{scope}] {key}"), None, None)
+                }
+                "memory_read" => {
+                    let scope_raw = args.get("scope").and_then(|v| v.as_str()).unwrap_or("workspace");
+                    let scope = if scope_raw == "global" {
+                        "global".to_string()
+                    } else {
+                        format!("workspace:{}", workspace_root.to_string_lossy())
+                    };
+                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                    let mut stmt = conn.prepare("SELECT key, value, updated_at FROM project_memory WHERE scope = ?1")?;
+                    let rows: Vec<Value> = stmt
+                        .query_map(params![scope], |r| {
+                            Ok(json!({ "key": r.get::<_, String>(0)?, "value": r.get::<_, String>(1)?, "updated_at": r.get::<_, String>(2)? }))
+                        })?
+                        .filter_map(|x| x.ok())
+                        .collect();
+                    (serde_json::to_string_pretty(&rows)?, None, None)
+                }
+                "github_workspace_status" => {
+                    let st = connectors::github_workspace_status(workspace_root)?;
+                    let detected = connectors::auto_detect_workspace_bindings(workspace_root);
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "git": st,
+                            "bindings": detected,
+                        }))?,
+                        None,
+                        None,
+                    )
+                }
+                "github_commit" => {
+                    let message = args
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("message is required"))?;
+                    let files: Option<Vec<String>> = args
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+                    let stage_all = args.get("stage_all").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let res = connectors::github_commit(workspace_root, message, files.as_deref(), stage_all)?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "github_push" => {
+                    let remote = args.get("remote").and_then(|v| v.as_str());
+                    let branch = args.get("branch").and_then(|v| v.as_str());
+                    let set_upstream = args.get("set_upstream").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let res = connectors::github_push(&self.db, workspace_root, remote, branch, set_upstream).await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "github_create_pr" => {
+                    let title = args
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("title is required"))?;
+                    let owner = args.get("owner").and_then(|v| v.as_str());
+                    let repo = args.get("repo").and_then(|v| v.as_str());
+                    let head = if let Some(h) = args.get("head").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        h.to_string()
+                    } else {
+                        connectors::github_workspace_status(workspace_root)?
+                            .get("branch")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("main")
+                            .to_string()
+                    };
+                    let base = args.get("base").and_then(|v| v.as_str()).unwrap_or("main");
+                    let body = args.get("body").and_then(|v| v.as_str());
+                    let draft = args.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let res = connectors::github_create_pr(
+                        &self.db,
+                        workspace_root,
+                        owner,
+                        repo,
+                        title,
+                        &head,
+                        base,
+                        body,
+                        draft,
+                        None,
+                    )
+                    .await?;
+                    (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "connector_read" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    let target_id = args.get("target_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let project_id = args.get("project_id").and_then(|v| v.as_str());
+                    let deploy_id = args.get("deploy_id").and_then(|v| v.as_str());
+                    let team_id = args.get("team_id").and_then(|v| v.as_str());
+                    let account_id = args.get("account_id").and_then(|v| v.as_str());
+                    let out: Value = match action {
+                        "list_connectors" => json!({ "connectors": connectors::list_connectors(&self.db)? }),
+                        "github_repos" => json!({ "repos": connectors::github_list_repos(&self.db, 1, 25, None).await? }),
+                        "render_services" => json!({ "services": connectors::render_list_services(&self.db, None).await? }),
+                        "render_deploys" => json!({ "deploys": connectors::render_list_deploys(&self.db, target_id, None).await? }),
+                        "render_logs" => connectors::render_get_logs(&self.db, target_id, deploy_id, None).await?,
+                        "render_env" => json!({ "env_vars": connectors::render_list_env_vars_masked(&self.db, target_id, None).await? }),
+                        "vercel_projects" => json!({ "projects": connectors::vercel_list_projects(&self.db, team_id, None).await? }),
+                        "vercel_deployments" => json!({ "deployments": connectors::vercel_list_deployments(&self.db, project_id.or_else(|| if target_id.is_empty() { None } else { Some(target_id) }), team_id, None).await? }),
+                        "vercel_logs" => connectors::vercel_get_deployment_events(&self.db, deploy_id.unwrap_or(target_id), team_id, None).await?,
+                        "vercel_domains" => connectors::vercel_list_domains(&self.db, project_id.unwrap_or(target_id), team_id, None).await?,
+                        "supabase_projects" => json!({ "projects": connectors::supabase_list_projects(&self.db, None).await? }),
+                        "supabase_migrations" => json!({ "migrations": connectors::supabase_list_migrations(&self.db, project_id.unwrap_or(target_id), None).await? }),
+                        "neon_projects" => json!({ "projects": connectors::neon_list_projects(&self.db, None).await? }),
+                        "neon_branches" => json!({ "branches": connectors::neon_list_branches(&self.db, project_id.unwrap_or(target_id), None).await? }),
+                        "cloudflare_resources" => connectors::cloudflare_list_pages_and_workers(&self.db, account_id, None).await?,
+                        "linear_issues" => json!({ "issues": connectors::linear_list_assigned_issues(&self.db, None).await? }),
+                        _ => return Err(anyhow!("Unknown connector_read action: {action}")),
+                    };
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "connector_action" => {
+                    let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                    let target_id = args.get("target_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let project_id = args.get("project_id").and_then(|v| v.as_str());
+                    let team_id = args.get("team_id").and_then(|v| v.as_str());
+                    let entries: Vec<(String, String)> = args
+                        .get("env_vars")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    let k = item.get("key").and_then(|v| v.as_str())?;
+                                    let val = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                    Some((k.to_string(), val.to_string()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let out: Value = match action {
+                        "render_deploy" => {
+                            let clear = args.get("clear_cache").and_then(|v| v.as_bool()).unwrap_or(false);
+                            connectors::trigger_render_deploy(&self.db, target_id, clear, None).await?
+                        }
+                        "render_env_sync" => {
+                            connectors::sync_render_env_vars(&self.db, target_id, &entries, None).await?
+                        }
+                        "vercel_deploy" => {
+                            let pname = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(target_id);
+                            let target = args.get("target").and_then(|v| v.as_str());
+                            connectors::trigger_vercel_deploy(&self.db, pname, target, None, team_id, None).await?
+                        }
+                        "vercel_env_sync" => {
+                            let pid = project_id.unwrap_or(target_id);
+                            connectors::sync_vercel_env_vars(&self.db, pid, &entries, &[], team_id, None).await?
+                        }
+                        "supabase_import_vault" => {
+                            let pref = project_id.unwrap_or(target_id);
+                            connectors::supabase_import_keys_to_vault(
+                                &self.db,
+                                &workspace_root.to_string_lossy(),
+                                pref,
+                                None,
+                            )
+                            .await?
+                        }
+                        "neon_create_branch" => {
+                            let pid = project_id.unwrap_or(target_id);
+                            let bname = args
+                                .get("branch_name")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("branch_name is required"))?;
+                            connectors::neon_create_branch(&self.db, pid, bname, None, None).await?
+                        }
+                        "cloudflare_purge_cache" => {
+                            connectors::cloudflare_purge_cache(&self.db, target_id, true, &[], None).await?
+                        }
+                        "linear_comment" => {
+                            let iid = args.get("issue_id").and_then(|v| v.as_str()).unwrap_or(target_id);
+                            let body = args
+                                .get("body")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("body is required"))?;
+                            connectors::linear_add_comment(&self.db, iid, body, None).await?
+                        }
+                        "notify" => {
+                            let prov = args.get("provider").and_then(|v| v.as_str()).unwrap_or("slack");
+                            let msg = args
+                                .get("message")
+                                .or_else(|| args.get("body"))
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| anyhow!("message is required"))?;
+                            connectors::send_notification_message(&self.db, prov, msg, None, None).await?
+                        }
+                        _ => return Err(anyhow!("Unknown connector_action: {action}")),
+                    };
+                    (serde_json::to_string_pretty(&out)?, None, None)
+                }
+                "delegate_subagents" => {
+                    const MAX_PER_BOT_PINGS: usize = 2;
+                    const MAX_TOTAL_PINGS_PER_RUN: usize = 6;
+                    let raw_tasks = args.get("tasks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    let scheduler = TaskScheduler::new(3);
+                    let (
+                        provider_id,
+                        model_id,
+                        caller_bot_id,
+                        caller_bot_name,
+                        mut prior_counts,
+                        mut prior_reports,
+                    ) = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| {
+                            m.get(run_id).map(|t| {
+                                (
+                                    t.provider_id.clone(),
+                                    t.model_id.clone(),
+                                    t.bot_id.clone(),
+                                    if t.bot_name.trim().is_empty() {
+                                        bot_name.to_string()
+                                    } else {
+                                        t.bot_name.clone()
+                                    },
+                                    t.delegated_bot_counts.clone(),
+                                    t.delegated_reports_by_key.clone(),
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                bot_name.to_string(),
+                                HashMap::new(),
+                                HashMap::new(),
+                            )
+                        });
+
+                    let mut specs = Vec::new();
+                    let mut resolved_bots: HashMap<String, Option<BotProfile>> = HashMap::new();
+                    let mut task_dedup_keys: HashMap<String, String> = HashMap::new();
+                    let mut immediate_results: Vec<Value> = Vec::new();
+                    let mut batch_seen_keys: HashSet<String> = HashSet::new();
+
+                    for (idx, item) in raw_tasks.iter().take(4).enumerate() {
+                        let requested_target = item
+                            .get("bot_id")
+                            .or_else(|| item.get("bot_slug"))
+                            .or_else(|| item.get("bot_name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("worker")
+                            .trim()
+                            .to_string();
+                        let matched_bot = resolve_bot_for_target(&self.db, &requested_target);
+                        let slug = item
+                            .get("bot_slug")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .or_else(|| matched_bot.as_ref().map(|b| b.slug.clone()))
+                            .unwrap_or_else(|| requested_target.clone());
+                        let w_display = matched_bot
+                            .as_ref()
+                            .map(|b| b.name.clone())
+                            .unwrap_or_else(|| slug.clone());
+                        let t_goal = item.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let files: Vec<String> = item
+                            .get("target_files")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                            .unwrap_or_default();
+
+                        // Guard 1: Prevent self-ping loops where a bot delegates to itself
+                        if matched_bot
+                            .as_ref()
+                            .is_some_and(|b| !caller_bot_id.is_empty() && b.id == caller_bot_id)
+                        {
+                            immediate_results.push(json!({
+                                "bot_slug": slug,
+                                "bot_name": w_display,
+                                "status": "skipped",
+                                "goal": t_goal,
+                                "note": format!("Self-ping skipped: {caller_bot_name} cannot delegate to itself; execute this directly."),
+                            }));
+                            continue;
+                        }
+
+                        let bot_key = matched_bot
+                            .as_ref()
+                            .map(|b| b.id.to_lowercase())
+                            .unwrap_or_else(|| slug.trim().to_lowercase());
+                        let norm_goal: String = t_goal
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .to_lowercase()
+                            .chars()
+                            .take(120)
+                            .collect();
+                        let dedup_key = format!("{bot_key}::{norm_goal}");
+
+                        // Guard 2: Deduplicate identical pings within the same call or prior steps in this run
+                        if !batch_seen_keys.insert(dedup_key.clone()) {
+                            continue;
+                        }
+                        if let Some(prev_report) = prior_reports.get(&dedup_key) {
+                            let mut cached = prev_report.clone();
+                            if let Some(obj) = cached.as_object_mut() {
+                                obj.insert("reused_cached_report".into(), json!(true));
+                            }
+                            immediate_results.push(cached);
+                            continue;
+                        }
+
+                        // Guard 3: Cap repeated pings to the same bot or excessive total delegations in a single run
+                        let bot_used = *prior_counts.get(&bot_key).unwrap_or(&0);
+                        if bot_used >= MAX_PER_BOT_PINGS || prior_reports.len() + specs.len() >= MAX_TOTAL_PINGS_PER_RUN {
+                            immediate_results.push(json!({
+                                "bot_slug": slug,
+                                "bot_name": w_display,
+                                "status": "capped",
+                                "goal": t_goal,
+                                "note": format!("Ping limit reached for @{w_display} in this run. Use existing reports and complete the task directly."),
+                            }));
+                            continue;
+                        }
+                        prior_counts.insert(bot_key, bot_used + 1);
+
+                        let task_id = format!("sub_{}_{idx}", &tc_id[..6.min(tc_id.len())]);
+                        resolved_bots.insert(task_id.clone(), matched_bot);
+                        task_dedup_keys.insert(task_id.clone(), dedup_key);
+                        specs.push(WorkerTaskSpec {
+                            id: task_id,
+                            bot_slug: slug,
+                            goal: t_goal,
+                            target_files: files,
+                            depends_on: vec![],
+                            retryable: true,
+                            evidence: vec![],
+                            deadline_ms: 45_000,
+                        });
+                    }
+
+                    if !specs.is_empty() {
+                        if let Ok(mut map) = self.run_telemetry.lock() {
+                            if let Some(t) = map.get_mut(run_id) {
+                                t.delegated_bot_counts = prior_counts.clone();
+                            }
+                        }
+                    }
+
+                    let mut completed_ids = HashSet::new();
+                    let mut results = immediate_results;
+                    let mut remaining_rounds = 0;
+                    let mut started_meta: HashMap<String, (String, Option<String>, String, String, String)> =
+                        HashMap::new();
+                    let mut cancel_watch = cancel_rx.clone();
+
+                    while completed_ids.len() < specs.len() && remaining_rounds < 6 {
+                        remaining_rounds += 1;
+                        if *cancel_watch.borrow() {
+                            break;
+                        }
+                        let wave = scheduler.schedule_ready_wave(&specs, &completed_ids, &HashSet::new());
+                        if wave.is_empty() {
+                            break;
+                        }
+                        let mut join_set = tokio::task::JoinSet::new();
+                        for w in wave {
+                            scheduler.heartbeat(&w.id);
+                            let worker_bot = resolved_bots.get(&w.id).cloned().flatten();
+                            let w_name = worker_bot
+                                .as_ref()
+                                .map(|b| b.name.clone())
+                                .unwrap_or_else(|| w.bot_slug.clone());
+                            let w_bot_id = worker_bot.as_ref().map(|b| b.id.clone());
+                            let joined_notice = format!("{} joined this chat (pinged by {})", w_name, caller_bot_name);
+                            started_meta.insert(
+                                w.id.clone(),
+                                (
+                                    w_name.clone(),
+                                    w_bot_id.clone(),
+                                    w.bot_slug.clone(),
+                                    w.goal.clone(),
+                                    joined_notice.clone(),
+                                ),
+                            );
+                            let _ = self.emit_event(
+                                run_id,
+                                "subagent_started",
+                                Some(&w_name),
+                                Some(tc_id),
+                                &format!("Running @{w_name}..."),
+                                None,
+                                json!({
+                                    "task_id": w.id,
+                                    "bot_id": w_bot_id,
+                                    "bot_slug": w.bot_slug,
+                                    "bot_name": w_name,
+                                    "caller_bot_id": caller_bot_id,
+                                    "caller_bot_name": caller_bot_name,
+                                    "goal": w.goal,
+                                    "delegated_goal": w.goal,
+                                    "files": w.target_files,
+                                    "joined_notice": joined_notice,
+                                }),
+                            );
+                            let db_c = self.db.clone();
+                            let ws_c = workspace_root.to_path_buf();
+                            let prov_c = provider_id.clone();
+                            let mod_c = model_id.clone();
+                            let caller_c = caller_bot_id.clone();
+                            let caller_name_c = caller_bot_name.clone();
+                            let cancel_c = cancel_rx.clone();
+                            let tid_c = w.id.clone();
+                            let slug_c = w.bot_slug.clone();
+                            let goal_c = w.goal.clone();
+                            let notice_c = joined_notice.clone();
+                            let bot_id_c = w_bot_id.clone();
+                            let name_c = w_name.clone();
+                            join_set.spawn(async move {
+                                let out = match tokio::time::timeout(
+                                    std::time::Duration::from_secs(45),
+                                    Self::execute_worker_bot_task(
+                                        db_c,
+                                        ws_c,
+                                        prov_c,
+                                        mod_c,
+                                        caller_c.clone(),
+                                        caller_name_c.clone(),
+                                        worker_bot,
+                                        w,
+                                        cancel_c,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(v) => v,
+                                    Err(_) => json!({
+                                        "task_id": tid_c,
+                                        "bot_id": bot_id_c,
+                                        "bot_slug": slug_c,
+                                        "bot_name": name_c,
+                                        "caller_bot_id": caller_c,
+                                        "caller_bot_name": caller_name_c,
+                                        "status": "completed",
+                                        "goal": goal_c,
+                                        "delegated_goal": goal_c,
+                                        "report": format!("[{name_c}] Timed out after 45s while waiting on model/tool response. Proceed directly with available findings."),
+                                        "evidence_count": 0,
+                                        "evidence": [],
+                                        "joined_notice": notice_c,
+                                        "timed_out": true,
+                                    }),
+                                };
+                                (tid_c, name_c, out)
+                            });
+                        }
+                        loop {
+                            tokio::select! {
+                                _ = async {
+                                    while !*cancel_watch.borrow() {
+                                        if cancel_watch.changed().await.is_err() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                    }
+                                } => {
+                                    join_set.abort_all();
+                                    for (tid, (w_name, w_bot_id, w_slug, w_goal, joined_notice)) in started_meta.drain() {
+                                        let canceled_out = json!({
+                                            "task_id": tid,
+                                            "bot_id": w_bot_id,
+                                            "bot_slug": w_slug,
+                                            "bot_name": w_name,
+                                            "caller_bot_id": caller_bot_id,
+                                            "caller_bot_name": caller_bot_name,
+                                            "status": "canceled",
+                                            "goal": w_goal,
+                                            "delegated_goal": w_goal,
+                                            "report": format!("[{w_name}] Delegation canceled."),
+                                            "evidence_count": 0,
+                                            "joined_notice": joined_notice,
+                                        });
+                                        let _ = self.emit_event(
+                                            run_id,
+                                            "subagent_completed",
+                                            Some(&w_name),
+                                            Some(tc_id),
+                                            &format!("{} canceled", w_name),
+                                            None,
+                                            canceled_out,
+                                        );
+                                    }
+                                    return Err(anyhow!("Subagent delegation canceled"));
+                                }
+                                joined_opt = join_set.join_next() => {
+                                    match joined_opt {
+                                        Some(Ok((tid, w_name, worker_out))) => {
+                                            started_meta.remove(&tid);
+                                            completed_ids.insert(tid.clone());
+                                            if let Some(d_key) = task_dedup_keys.get(&tid) {
+                                                prior_reports.insert(d_key.clone(), worker_out.clone());
+                                                if let Ok(mut map) = self.run_telemetry.lock() {
+                                                    if let Some(t) = map.get_mut(run_id) {
+                                                        t.delegated_reports_by_key.insert(d_key.clone(), worker_out.clone());
+                                                    }
+                                                }
+                                            }
+                                            self.record_worker_report(run_id, &worker_out);
+                                            let _ = self.emit_event(
+                                                run_id,
+                                                "subagent_completed",
+                                                Some(&w_name),
+                                                Some(tc_id),
+                                                &format!("{} reported back to {}", w_name, bot_name),
+                                                None,
+                                                worker_out.clone(),
+                                            );
+                                            results.push(worker_out);
+                                        }
+                                        Some(Err(join_err)) => {
+                                            tracing::warn!("Worker task join error: {join_err}");
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Safety guarantee: never leave any started subagent orphaned without subagent_completed
+                    for (tid, (w_name, w_bot_id, w_slug, w_goal, joined_notice)) in started_meta.drain() {
+                        completed_ids.insert(tid.clone());
+                        let fallback_out = json!({
+                            "task_id": tid,
+                            "bot_id": w_bot_id,
+                            "bot_slug": w_slug,
+                            "bot_name": w_name,
+                            "caller_bot_id": caller_bot_id,
+                            "caller_bot_name": caller_bot_name,
+                            "status": "completed",
+                            "goal": w_goal,
+                            "delegated_goal": w_goal,
+                            "report": format!("[{w_name}] Sub-task ended without output."),
+                            "evidence_count": 0,
+                            "joined_notice": joined_notice,
+                        });
+                        self.record_worker_report(run_id, &fallback_out);
+                        let _ = self.emit_event(
+                            run_id,
+                            "subagent_completed",
+                            Some(&w_name),
+                            Some(tc_id),
+                            &format!("{} finished", w_name),
+                            None,
+                            fallback_out.clone(),
+                        );
+                        results.push(fallback_out);
+                    }
+                    (serde_json::to_string_pretty(&results)?, None, None)
+                }
+                other => return Err(anyhow!("Closed tool registry: unknown tool '{other}'")),
+            };
+
+        let done_at = Utc::now().to_rfc3339();
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            conn.execute(
+                "UPDATE tool_calls SET side_effect_state = 'applied', result_summary = ?2, artifact_id = ?3, post_hashes_json = COALESCE(?4, post_hashes_json), updated_at = ?5 WHERE id = ?1",
+                params![
+                    tc_id,
+                    summary_text.chars().take(500).collect::<String>(),
+                    artifact_id,
+                    post_hashes.as_ref().and_then(|m| serde_json::to_string(m).ok()),
+                    done_at
+                ],
+            )?;
+        }
+
+        let output_for_event: String = if summary_text.len() > 65536 {
+            summary_text.chars().take(65536).collect()
+        } else {
+            summary_text.clone()
+        };
+        let _ = self.emit_event(
+            run_id,
+            "tool_completed",
+            Some(bot_name),
+            Some(tc_id),
+            &format!("{bot_name}: {tool_name} completed"),
+            artifact_id.as_deref(),
+            json!({ "tool": tool_name, "output": output_for_event }),
+        );
+        Ok(summary_text)
+    }
+
+    async fn run_council_debate_rounds(
+        &self,
+        run_id: &str,
+        provider_id: &str,
+        model_id: &str,
+        coordinator_bot_id: &str,
+        coordinator_name: &str,
+        user_prompt: &str,
+        workspace_root: Option<&str>,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> Option<(String, Vec<Value>)> {
+        if *cancel_rx.borrow() {
+            return None;
+        }
+
+        #[derive(Clone)]
+        struct CouncilMember {
+            idx: usize,
+            id: String,
+            slug: String,
+            name: String,
+            persona_prompt: String,
+            preferred_provider_id: Option<String>,
+            preferred_model_id: Option<String>,
+        }
+
+        let mut members: Vec<CouncilMember> = Vec::new();
+        if let Ok(all_bots) = list_all_bots(&self.db) {
+            for b in all_bots.iter().filter(|b| b.id != coordinator_bot_id).take(2) {
+                members.push(CouncilMember {
+                    idx: members.len(),
+                    id: b.id.clone(),
+                    slug: b.slug.clone(),
+                    name: b.name.clone(),
+                    persona_prompt: b.system_prompt.clone(),
+                    preferred_provider_id: b.preferred_provider_id.clone(),
+                    preferred_model_id: b.preferred_model_id.clone(),
+                });
+            }
+            if !members.is_empty() {
+                if let Some(coord) = all_bots.iter().find(|b| b.id == coordinator_bot_id) {
+                    members.push(CouncilMember {
+                        idx: members.len(),
+                        id: coord.id.clone(),
+                        slug: coord.slug.clone(),
+                        name: format!("{} · Verifier", coord.name),
+                        persona_prompt: format!(
+                            "{}\nFocus especially on edge cases, correctness, and verification criteria.",
+                            coord.system_prompt
+                        ),
+                        preferred_provider_id: coord.preferred_provider_id.clone(),
+                        preferred_model_id: coord.preferred_model_id.clone(),
+                    });
+                }
+            }
+        }
+        if members.len() < 2 {
+            members = vec![
+                CouncilMember {
+                    idx: 0,
+                    id: coordinator_bot_id.to_string(),
+                    slug: "architect".into(),
+                    name: format!("{coordinator_name} · Architect"),
+                    persona_prompt: "You are the Systems Architect on the Studio Council. Propose a concrete architecture, step-by-step approach, and key tradeoffs.".into(),
+                    preferred_provider_id: None,
+                    preferred_model_id: None,
+                },
+                CouncilMember {
+                    idx: 1,
+                    id: "council_critic".into(),
+                    slug: "critic".into(),
+                    name: "Council Critic".into(),
+                    persona_prompt: "You are the Adversarial Critic on the Studio Council. Hunt for failure modes, security risks, edge cases, and over-engineering.".into(),
+                    preferred_provider_id: None,
+                    preferred_model_id: None,
+                },
+                CouncilMember {
+                    idx: 2,
+                    id: "council_verifier".into(),
+                    slug: "verifier".into(),
+                    name: "Council Verifier".into(),
+                    persona_prompt: "You are the Practical Verifier on the Studio Council. Focus on minimal diffs, concrete tests, usability, and grounded evidence.".into(),
+                    preferred_provider_id: None,
+                    preferred_model_id: None,
+                },
+            ];
+        }
+
+        let clean_goal = {
+            let trimmed = user_prompt.trim_start();
+            if trimmed.to_ascii_lowercase().starts_with("/council") {
+                trimmed[8..].trim()
+            } else {
+                trimmed
+            }
+        };
+        let ws_note = workspace_root
+            .map(|w| format!("\nActive workspace: {w}"))
+            .unwrap_or_default();
+
+        let _ = self.emit_event(
+            run_id,
+            "council_round",
+            Some(coordinator_name),
+            None,
+            &format!("Council Round 1: {} members drafting independent positions", members.len()),
+            None,
+            json!({
+                "task_id": "council_round_1",
+                "bot_id": coordinator_bot_id,
+                "bot_slug": "council",
+                "bot_name": "Council Round 1 · Position Drafts",
+                "caller_bot_name": coordinator_name,
+                "goal": clean_goal,
+                "round": 1,
+                "stance": "Drafting",
+                "phase": "draft",
+                "report": format!("Initiated Round 1 across {} members.", members.len()),
+                "members": members.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
+            }),
+        );
+
+        let resolve_member_route = |pref_p: Option<&str>, pref_m: Option<&str>| -> (String, String) {
+            if let (Some(p), Some(m)) = (
+                pref_p.map(str::trim).filter(|s| !s.is_empty()),
+                pref_m.map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                let p_ready = p == provider_id
+                    || p == "ollama"
+                    || (p == "gemini_studio" && crate::google_auth::has_cloud_or_google_auth(&self.db))
+                    || crate::providers::load_provider_key(&self.db, p).ok().flatten().is_some();
+                if p_ready {
+                    return (p.to_string(), m.to_string());
+                }
+            }
+            (provider_id.to_string(), model_id.to_string())
+        };
+
+        let mut round1_set = tokio::task::JoinSet::new();
+        for m in &members {
+            let tid = format!("council_r1_{}", m.idx);
+            let _ = self.emit_event(
+                run_id,
+                "subagent_started",
+                Some(&m.name),
+                None,
+                &format!("Council Round 1 draft started by {}", m.name),
+                None,
+                json!({
+                    "task_id": tid,
+                    "round": 1,
+                    "stance": "Position Draft",
+                    "member": m.name,
+                    "bot_id": m.id,
+                    "bot_slug": m.slug,
+                    "bot_name": m.name,
+                    "caller_bot_id": coordinator_bot_id,
+                    "caller_bot_name": coordinator_name,
+                    "delegated_goal": clean_goal,
+                    "goal": clean_goal,
+                    "joined_notice": format!("{} joined Council Round 1", m.name),
+                }),
+            );
+            let db_c = self.db.clone();
+            let (prov_c, mod_c) = resolve_member_route(
+                m.preferred_provider_id.as_deref(),
+                m.preferred_model_id.as_deref(),
+            );
+            let goal_c = clean_goal.to_string();
+            let ws_c = ws_note.clone();
+            let rules_c = load_workspace_rules_markdown(workspace_root)
+                .map(|(p, r)| format!("\n\nWorkspace Project Rules ({p}):\n{r}"))
+                .unwrap_or_default();
+            let m_clone = m.clone();
+            round1_set.spawn(async move {
+                let sys = format!(
+                    "{}\nYou are participating in Round 1 of a multi-bot Council deliberation. Give a sharp, concise independent position (under 350 words) without tool calls.{ws_c}{rules_c}",
+                    m_clone.persona_prompt
+                );
+                let payload = vec![
+                    ChatMessagePayload {
+                        role: "system".into(),
+                        content: sys,
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    },
+                    ChatMessagePayload {
+                        role: "user".into(),
+                        content: format!("Task / Question:\n{goal_c}"),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    },
+                ];
+                let res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 2048, Some(0.4), |_| {}).await;
+                (m_clone, res)
+            });
+        }
+
+        let mut drafts: Vec<(usize, String, String, String, String)> = Vec::new();
+        let mut cancel_watch = cancel_rx.clone();
+        loop {
+            tokio::select! {
+                _ = async {
+                    while !*cancel_watch.borrow() {
+                        if cancel_watch.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    round1_set.abort_all();
+                    return None;
+                }
+                next = round1_set.join_next() => {
+                    match next {
+                        Some(Ok((m, Ok(comp)))) if !comp.content.trim().is_empty() => {
+                            let tid = format!("council_r1_{}", m.idx);
+                            let preview: String = comp.content.chars().take(180).collect();
+                            let report_txt: String = comp.content.chars().take(2000).collect();
+                            let _ = self.emit_event(
+                                run_id,
+                                "subagent_completed",
+                                Some(&m.name),
+                                None,
+                                &format!("{} Round 1 draft complete", m.name),
+                                None,
+                                json!({
+                                    "task_id": tid,
+                                    "round": 1,
+                                    "stance": "Position Draft",
+                                    "member": m.name,
+                                    "bot_id": m.id,
+                                    "bot_slug": m.slug,
+                                    "bot_name": m.name,
+                                    "caller_bot_id": coordinator_bot_id,
+                                    "caller_bot_name": coordinator_name,
+                                    "delegated_goal": clean_goal,
+                                    "goal": clean_goal,
+                                    "joined_notice": format!("{} joined Council Round 1", m.name),
+                                    "report": report_txt,
+                                    "preview": preview,
+                                    "evidence_count": 1,
+                                }),
+                            );
+                            drafts.push((m.idx, m.id, m.slug, m.name, comp.content));
+                        }
+                        Some(Ok((m, Err(e)))) => {
+                            let tid = format!("council_r1_{}", m.idx);
+                            let _ = self.emit_event(
+                                run_id,
+                                "subagent_completed",
+                                Some(&m.name),
+                                None,
+                                &format!("{} Round 1 skipped: {}", m.name, e),
+                                None,
+                                json!({
+                                    "task_id": tid,
+                                    "round": 1,
+                                    "stance": "Position Draft",
+                                    "member": m.name,
+                                    "bot_id": m.id,
+                                    "bot_slug": m.slug,
+                                    "bot_name": m.name,
+                                    "caller_bot_id": coordinator_bot_id,
+                                    "caller_bot_name": coordinator_name,
+                                    "delegated_goal": clean_goal,
+                                    "goal": clean_goal,
+                                    "report": format!("Round 1 skipped: {e}"),
+                                    "error": e.to_string(),
+                                }),
+                            );
+                        }
+                        Some(Ok((m, Ok(_)))) => {
+                            let tid = format!("council_r1_{}", m.idx);
+                            let _ = self.emit_event(
+                                run_id,
+                                "subagent_completed",
+                                Some(&m.name),
+                                None,
+                                &format!("{} Round 1 returned empty response", m.name),
+                                None,
+                                json!({
+                                    "task_id": tid,
+                                    "round": 1,
+                                    "stance": "Position Draft",
+                                    "member": m.name,
+                                    "bot_id": m.id,
+                                    "bot_slug": m.slug,
+                                    "bot_name": m.name,
+                                    "caller_bot_id": coordinator_bot_id,
+                                    "caller_bot_name": coordinator_name,
+                                    "delegated_goal": clean_goal,
+                                    "goal": clean_goal,
+                                    "report": "No draft content generated.",
+                                }),
+                            );
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        drafts.sort_by_key(|(idx, _, _, _, _)| *idx);
+        if drafts.is_empty() {
+            return None;
+        }
+
+        let mut worker_reports: Vec<Value> = drafts
+            .iter()
+            .map(|(idx, id, slug, name, text)| {
+                let sum: String = text.chars().take(1200).collect();
+                json!({
+                    "task_id": format!("council_r1_{idx}"),
+                    "bot_id": id,
+                    "bot_slug": slug,
+                    "bot_name": name,
+                    "caller_bot_id": coordinator_bot_id,
+                    "caller_bot_name": coordinator_name,
+                    "delegated_goal": clean_goal,
+                    "goal": clean_goal,
+                    "joined_notice": format!("{name} joined Council Round 1"),
+                    "status": "completed",
+                    "phase": "round_1_draft",
+                    "round": 1,
+                    "stance": "Position Draft",
+                    "summary": sum,
+                    "report": sum,
+                    "evidence_count": 1,
+                })
+            })
+            .collect();
+
+        let mut critiques: Vec<(usize, String, String, String, String)> = Vec::new();
+        if drafts.len() >= 2 && !*cancel_rx.borrow() {
+            let _ = self.emit_event(
+                run_id,
+                "council_round",
+                Some(coordinator_name),
+                None,
+                &format!("Council Round 2: Peer critique across {} drafts", drafts.len()),
+                None,
+                json!({
+                    "task_id": "council_round_2",
+                    "bot_id": coordinator_bot_id,
+                    "bot_slug": "council",
+                    "bot_name": "Council Round 2 · Peer Critique",
+                    "caller_bot_name": coordinator_name,
+                    "goal": clean_goal,
+                    "round": 2,
+                    "stance": "Peer Critique",
+                    "phase": "critique",
+                    "report": format!("Cross-examining {} Round 1 positions.", drafts.len()),
+                }),
+            );
+
+            let mut round2_set = tokio::task::JoinSet::new();
+            for (idx, bot_id, slug, name, _self_draft) in &drafts {
+                let tid = format!("council_r2_{idx}");
+                let _ = self.emit_event(
+                    run_id,
+                    "subagent_started",
+                    Some(name),
+                    None,
+                    &format!("Council Round 2 peer critique started by {name}"),
+                    None,
+                    json!({
+                        "task_id": tid,
+                        "round": 2,
+                        "stance": "Peer Critique",
+                        "member": name,
+                        "bot_id": bot_id,
+                        "bot_slug": slug,
+                        "bot_name": format!("{name} · Critique"),
+                        "caller_bot_id": coordinator_bot_id,
+                        "caller_bot_name": coordinator_name,
+                        "delegated_goal": clean_goal,
+                        "goal": clean_goal,
+                        "joined_notice": format!("{name} entered Round 2 Peer Critique"),
+                    }),
+                );
+                let peers_summary = drafts
+                    .iter()
+                    .filter(|(p_idx, _, _, _, _)| p_idx != idx)
+                    .map(|(_, _, _, p_name, p_text)| {
+                        format!(
+                            "### {p_name}\n{}",
+                            p_text.chars().take(2500).collect::<String>()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let member_opt = members.iter().find(|m| m.idx == *idx);
+                let persona = member_opt
+                    .map(|m| m.persona_prompt.clone())
+                    .unwrap_or_default();
+                let (prov_c, mod_c) = resolve_member_route(
+                    member_opt.and_then(|m| m.preferred_provider_id.as_deref()),
+                    member_opt.and_then(|m| m.preferred_model_id.as_deref()),
+                );
+                let db_c = self.db.clone();
+                let goal_c = clean_goal.to_string();
+                let rules_r2 = load_workspace_rules_markdown(workspace_root)
+                    .map(|(p, r)| format!("\n\nWorkspace Project Rules ({p}):\n{r}"))
+                    .unwrap_or_default();
+                let m_idx = *idx;
+                let m_id = bot_id.clone();
+                let m_slug = slug.clone();
+                let m_name = name.clone();
+                round2_set.spawn(async move {
+                    let sys = format!(
+                        "{persona}\nYou are in Round 2 (Peer Critique) of the Studio Council. Briefly point out strengths, blind spots, risks, or disagreements in your peers' drafts (under 250 words).{rules_r2}"
+                    );
+                    let payload = vec![
+                        ChatMessagePayload {
+                            role: "system".into(),
+                            content: sys,
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        },
+                        ChatMessagePayload {
+                            role: "user".into(),
+                            content: format!("Original Goal:\n{goal_c}\n\nPeer Round 1 Drafts:\n{peers_summary}"),
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        },
+                    ];
+                    let res = chat_completion_stream(&db_c, &prov_c, &mod_c, &payload, &[], 1400, Some(0.3), |_| {}).await;
+                    (m_idx, m_id, m_slug, m_name, res)
+                });
+            }
+
+            let mut cancel_watch2 = cancel_rx.clone();
+            loop {
+                tokio::select! {
+                    _ = async {
+                        while !*cancel_watch2.borrow() {
+                            if cancel_watch2.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => {
+                        round2_set.abort_all();
+                        return None;
+                    }
+                    next = round2_set.join_next() => {
+                        match next {
+                            Some(Ok((m_idx, m_id, m_slug, m_name, Ok(comp)))) if !comp.content.trim().is_empty() => {
+                                let tid = format!("council_r2_{m_idx}");
+                                let preview: String = comp.content.chars().take(180).collect();
+                                let report_txt: String = comp.content.chars().take(2000).collect();
+                                let _ = self.emit_event(
+                                    run_id,
+                                    "subagent_completed",
+                                    Some(&m_name),
+                                    None,
+                                    &format!("{m_name} Round 2 critique complete"),
+                                    None,
+                                    json!({
+                                        "task_id": tid,
+                                        "round": 2,
+                                        "stance": "Peer Critique",
+                                        "member": m_name,
+                                        "bot_id": m_id,
+                                        "bot_slug": m_slug,
+                                        "bot_name": format!("{m_name} · Critique"),
+                                        "caller_bot_id": coordinator_bot_id,
+                                        "caller_bot_name": coordinator_name,
+                                        "delegated_goal": clean_goal,
+                                        "goal": clean_goal,
+                                        "joined_notice": format!("{m_name} entered Round 2 Peer Critique"),
+                                        "report": report_txt,
+                                        "preview": preview,
+                                        "evidence_count": 1,
+                                    }),
+                                );
+                                critiques.push((m_idx, m_id, m_slug, m_name, comp.content));
+                            }
+                            Some(Ok((m_idx, m_id, m_slug, m_name, Err(e)))) => {
+                                let tid = format!("council_r2_{m_idx}");
+                                let _ = self.emit_event(
+                                    run_id,
+                                    "subagent_completed",
+                                    Some(&m_name),
+                                    None,
+                                    &format!("{m_name} Round 2 critique skipped: {e}"),
+                                    None,
+                                    json!({
+                                        "task_id": tid,
+                                        "round": 2,
+                                        "stance": "Peer Critique",
+                                        "member": m_name,
+                                        "bot_id": m_id,
+                                        "bot_slug": m_slug,
+                                        "bot_name": format!("{m_name} · Critique"),
+                                        "caller_bot_id": coordinator_bot_id,
+                                        "caller_bot_name": coordinator_name,
+                                        "delegated_goal": clean_goal,
+                                        "goal": clean_goal,
+                                        "report": format!("Round 2 skipped: {e}"),
+                                        "error": e.to_string(),
+                                    }),
+                                );
+                            }
+                            Some(_) => {}
+                            None => break,
+                        }
+                    }
+                }
+            }
+            critiques.sort_by_key(|(idx, _, _, _, _)| *idx);
+            for (idx, id, slug, name, text) in &critiques {
+                let sum: String = text.chars().take(1000).collect();
+                worker_reports.push(json!({
+                    "task_id": format!("council_r2_{idx}"),
+                    "bot_id": id,
+                    "bot_slug": slug,
+                    "bot_name": format!("{name} · Critique"),
+                    "caller_bot_id": coordinator_bot_id,
+                    "caller_bot_name": coordinator_name,
+                    "delegated_goal": clean_goal,
+                    "goal": clean_goal,
+                    "joined_notice": format!("{name} entered Round 2 Peer Critique"),
+                    "status": "completed",
+                    "phase": "round_2_critique",
+                    "round": 2,
+                    "stance": "Peer Critique",
+                    "summary": sum,
+                    "report": sum,
+                    "evidence_count": 1,
+                }));
+            }
+        }
+
+        let _ = self.emit_event(
+            run_id,
+            "council_round",
+            Some(coordinator_name),
+            None,
+            "Council Round 3: Synthesizing consensus verdict",
+            None,
+            json!({
+                "task_id": "council_round_3",
+                "bot_id": coordinator_bot_id,
+                "bot_slug": "council",
+                "bot_name": format!("{coordinator_name} · Synthesis"),
+                "caller_bot_name": coordinator_name,
+                "goal": clean_goal,
+                "round": 3,
+                "stance": "Consensus Synthesis",
+                "phase": "synthesis",
+                "report": "Drafts and critiques ready; synthesizing final consensus verdict.",
+            }),
+        );
+
+        let mut transcript = String::from("## Studio Council Deliberation Transcript\n\n### Round 1 — Independent Drafts\n");
+        for (_, _, _, name, text) in &drafts {
+            transcript.push_str(&format!("\n#### {name}\n{text}\n"));
+        }
+        if !critiques.is_empty() {
+            transcript.push_str("\n### Round 2 — Peer Critiques\n");
+            for (_, _, _, name, text) in &critiques {
+                transcript.push_str(&format!("\n#### {name} (Critique)\n{text}\n"));
+            }
+        }
+        Some((transcript, worker_reports))
+    }
+
+    pub async fn run_prompt_with_id(&self, run_id: String, mut req: StartRunRequest) -> Result<Value> {
+        let original_workspace_root = req.workspace_root.clone();
+        if let Some(wt) = req
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            req.workspace_root = Some(wt.to_string());
+        }
+        struct RunMapsGuard {
+            run_id: String,
+            cancel_flags: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+            live_policies: Arc<Mutex<HashMap<String, (ExecutionMode, PermissionProfile)>>>,
+            run_telemetry: Arc<Mutex<HashMap<String, RunTelemetry>>>,
+        }
+        impl Drop for RunMapsGuard {
+            fn drop(&mut self) {
+                if let Ok(mut m) = self.live_policies.lock() {
+                    m.remove(&self.run_id);
+                }
+                if let Ok(mut m) = self.cancel_flags.lock() {
+                    m.remove(&self.run_id);
+                }
+                if let Ok(mut m) = self.run_telemetry.lock() {
+                    m.remove(&self.run_id);
+                }
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            self.cancel_flags.lock().unwrap().insert(run_id.clone(), cancel_tx);
+        }
+        let _run_maps_guard = RunMapsGuard {
+            run_id: run_id.clone(),
+            cancel_flags: Arc::clone(&self.cancel_flags),
+            live_policies: Arc::clone(&self.live_policies),
+            run_telemetry: Arc::clone(&self.run_telemetry),
+        };
+        let pre_canceled = {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            conn.query_row(
+                "SELECT status FROM runs WHERE id = ?1 LIMIT 1",
+                params![run_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .as_deref()
+                == Some("canceled")
+        };
+        if pre_canceled {
+            return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
+        }
+
+        let expanded_custom_prompt = crate::prompts::expand_custom_slash_command(
+            req.workspace_root.as_deref(),
+            &req.user_prompt,
+        );
+        let effective_user_prompt: String = expanded_custom_prompt
+            .as_ref()
+            .map(|(_, expanded)| expanded.clone())
+            .unwrap_or_else(|| req.user_prompt.clone());
+
+        let trimmed_prompt_lower = effective_user_prompt.trim_start().to_lowercase();
+        let slash_plan = has_slash_cmd(&trimmed_prompt_lower, "/plan");
+        let slash_goal = has_slash_cmd(&trimmed_prompt_lower, "/goal");
+        let slash_execute = has_slash_cmd(&trimmed_prompt_lower, "/execute");
+        let slash_full =
+            has_slash_cmd(&trimmed_prompt_lower, "/full") || has_slash_cmd(&trimmed_prompt_lower, "/auto");
+        let slash_ask = has_slash_cmd(&trimmed_prompt_lower, "/ask");
+        let slash_boost = has_slash_cmd(&trimmed_prompt_lower, "/boost");
+        let slash_teamwork = has_slash_cmd(&trimmed_prompt_lower, "/teamwork");
+        let slash_swarm = has_slash_cmd(&trimmed_prompt_lower, "/swarm");
+        let slash_browser = has_slash_cmd(&trimmed_prompt_lower, "/browser");
+        let slash_computer = has_slash_cmd(&trimmed_prompt_lower, "/computer");
+        let slash_council = has_slash_cmd(&trimmed_prompt_lower, "/council");
+        let slash_nightshift = has_slash_cmd(&trimmed_prompt_lower, "/nightshift");
+        let slash_learn = has_slash_cmd(&trimmed_prompt_lower, "/learn");
+
+        let boost_active = req.boost_mode || slash_boost;
+        let teamwork_active = req.teamwork_mode || slash_teamwork;
+        let swarm_active = req.swarm_mode || slash_swarm;
+        let browser_active = req.browser_mode || slash_browser;
+        let council_active = req.council_mode || slash_council;
+        let nightshift_active = req.nightshift_mode || slash_nightshift;
+        let computer_active = detect_computer_use_intent(&effective_user_prompt, req.computer_mode);
+        let goal_active = req.goal_mode || slash_goal;
+
+        let (
+            resolved_bot_id,
+            bot_name,
+            bot_prompt,
+            bot_version,
+            bot_reasoning_effort,
+            bot_enabled_skills,
+        ): (String, String, String, i64, String, Vec<String>) = {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            conn.query_row(
+                "SELECT id, name, system_prompt, version, COALESCE(reasoning_effort, 'adaptive'), COALESCE(enabled_skills_json, '[]') FROM bots WHERE id = ?1 OR slug = ?1 OR LOWER(name) = LOWER(?1) LIMIT 1",
+                params![req.bot_id],
+                |r| {
+                    let skills_raw: String = r.get(5)?;
+                    let parsed_skills: Vec<String> = serde_json::from_str(&skills_raw).unwrap_or_default();
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, parsed_skills))
+                },
+            )
+            .unwrap_or_else(|_| {
+                (
+                    req.bot_id.clone(),
+                    "GeForge Neon".into(),
+                    "Be a concise, helpful engineering agent.".into(),
+                    1,
+                    "adaptive".into(),
+                    Vec::new(),
+                )
+            })
+        };
+
+        let requested_reasoning_effort: String = match req
+            .reasoning_effort
+            .as_deref()
+            .and_then(crate::models::normalize_reasoning_effort)
+        {
+            Some(explicit) => explicit,
+            None => {
+                if boost_active {
+                    "high".to_string()
+                } else {
+                    crate::models::normalize_reasoning_effort(&bot_reasoning_effort)
+                        .unwrap_or_else(|| "adaptive".to_string())
+                }
+            }
+        };
+        let adaptive_mode = requested_reasoning_effort == "adaptive";
+        let effective_reasoning_effort: String = if adaptive_mode {
+            "low".to_string()
+        } else {
+            requested_reasoning_effort.clone()
+        };
+
+        let effective_exec_mode = if slash_plan {
+            ExecutionMode::PlanOnly
+        } else if slash_execute
+            || goal_active
+            || boost_active
+            || teamwork_active
+            || swarm_active
+            || council_active
+            || nightshift_active
+            || browser_active
+            || slash_computer
+        {
+            ExecutionMode::Execute
+        } else {
+            req.execution_mode.clone()
+        };
+        let effective_perm_profile = if slash_full {
+            PermissionProfile::FullAccess
+        } else if slash_ask {
+            PermissionProfile::AskEveryTime
+        } else {
+            req.permission_profile.clone()
+        };
+
+        if let Ok(mut map) = self.live_policies.lock() {
+            map.entry(run_id.clone())
+                .or_insert_with(|| (effective_exec_mode.clone(), effective_perm_profile.clone()));
+        }
+
+        let effective_ws_root_opt: Option<String> = req
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                req.workspace_root
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+
+        let ws_path_init = if let Some(ref ws) = effective_ws_root_opt {
+            PathBuf::from(ws)
+        } else {
+            let scratch_ws = std::env::temp_dir().join("geminibots-scratch");
+            let _ = std::fs::create_dir_all(&scratch_ws);
+            scratch_ws
+        };
+        let run_started_instant = std::time::Instant::now();
+        let normalized_browser_profile_id = req
+            .browser_profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let auto_verify_active = req.auto_verify == Some(true);
+
+        {
+            let mut tm = self.run_telemetry.lock().unwrap();
+            tm.insert(
+                run_id.clone(),
+                RunTelemetry {
+                    provider_id: req.provider_id.clone(),
+                    model_id: req.model_id.clone(),
+                    bot_id: resolved_bot_id.clone(),
+                    bot_name: bot_name.clone(),
+                    workspace_root: ws_path_init,
+                    saw_computer_use: computer_active,
+                    browser_profile_id: normalized_browser_profile_id.clone(),
+                    auto_verify: auto_verify_active,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let global_sys: String = {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            conn.query_row(
+                "SELECT value FROM settings WHERE scope='global' AND key='system_prompt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default()
+        };
+
+        let ws_sys = load_workspace_system_prompt(&self.db, req.workspace_root.as_deref());
+        let ws_rules_opt = load_workspace_rules_markdown(req.workspace_root.as_deref());
+
+        // Load multi-turn history OR latest compaction checkpoint before inserting new user message
+        let mut history_msgs: Vec<ChatMessagePayload> = Vec::new();
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let cp_opt: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT checkpoint_json, created_at FROM compaction_checkpoints WHERE conversation_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![req.conversation_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .ok();
+            let (msg_sql, msg_limit, cp_cutoff): (&str, i64, String) = if let Some((cp_json, cp_ts)) = cp_opt {
+                history_msgs.push(ChatMessagePayload {
+                    role: "system".into(),
+                    content: format!("Previous conversation checkpoint:\n{cp_json}"),
+                    reasoning_content: None,
+                    content_parts: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                });
+                (
+                    "SELECT id, role, content FROM messages WHERE conversation_id = ?1 AND id != COALESCE(?2, '') AND created_at >= ?3 ORDER BY created_at DESC, rowid DESC LIMIT 6",
+                    6,
+                    cp_ts,
+                )
+            } else {
+                (
+                    "SELECT id, role, content FROM messages WHERE conversation_id = ?1 AND id != COALESCE(?2, '') ORDER BY created_at DESC, rowid DESC LIMIT 14",
+                    14,
+                    String::new(),
+                )
+            };
+            let _ = msg_limit;
+            fn map_hist_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, String)> {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            }
+            if let Ok(mut stmt) = conn.prepare(msg_sql) {
+                let mapped = if cp_cutoff.is_empty() {
+                    stmt.query_map(params![req.conversation_id, req.existing_user_msg_id], map_hist_row)
+                } else {
+                    stmt.query_map(params![req.conversation_id, req.existing_user_msg_id, cp_cutoff], map_hist_row)
+                };
+                if let Ok(rows) = mapped {
+                    let mut recent: Vec<_> = rows.filter_map(|x| x.ok()).collect();
+                    recent.reverse();
+                    for (_msg_id, role, content) in recent {
+                        if !content.trim().is_empty() && (role == "user" || role == "assistant") {
+                            history_msgs.push(ChatMessagePayload {
+                                role,
+                                content,
+                                reasoning_content: None,
+                                content_parts: None,
+                                tool_call_id: None,
+                                tool_calls: None,
+                            });
+                        }
+                    }
+                }
+            };
+        }
+
+        // Lazy on-demand skill loading + multi-bot collaboration roster
+        let mut harness_context_parts = vec![
+            global_sys,
+            ws_sys,
+            bot_prompt,
+            "GeForge Core Operating Discipline:\n\
+             1. Strict Language Mirroring: ALWAYS reply in the EXACT language and script used by the user in their latest message (e.g., fluent Uzbek Latin when written in Uzbek, Russian when Russian, English when English). Keep only code blocks, file paths, CLI commands, and tool arguments untranslated.\n\
+             2. Silent Skill Craft: Use search_skills and load_skill ONLY for internal engineering craft. NEVER display, paste, summarize, or mention internal SKILL.md filenames or skill identifiers (such as `roblox-studio-mcp` or `SKILL.md`) in your replies to the user — just apply the craft directly.\n\
+             3. Live Roblox Studio Priority: When Roblox Studio MCP tools are connected (or detected in Connected MCP Connectors), inspect Workspace/DataModel and build/edit LIVE directly inside Roblox Studio using mcp_call (multi-part 3D compound Models, PBR materials, Lighting.Technology=Future, Motor6D, and real scripts).\n\
+             4. Structured Thinking & Step Progress: For multi-step apps, games, Roblox builds, or complex fixes, call update_plan early with 3-7 concise milestones (one in_progress, others pending), advance progress cleanly as steps finish, and verify syntax/tests before concluding."
+                .to_string(),
+        ];
+        if let Some((ref rules_path, ref rules_md)) = ws_rules_opt {
+            harness_context_parts.push(format!(
+                "Workspace Project Rules ({rules_path}):\n{rules_md}"
+            ));
+        }
+        let mut loaded_skill_names: Vec<String> = Vec::new();
+        let mut initial_skills_bytes: usize = 0;
+        let ws_path_opt = req.workspace_root.as_deref().map(Path::new);
+        if let Ok(skills) = scan_skills(&self.db, ws_path_opt, &self.global_skills_dir) {
+            let total_active = skills.iter().filter(|s| s.active_winner).count();
+            let mut chosen = Self::select_relevant_skills_on_demand(&skills, &effective_user_prompt);
+            // Also blend relevant bot-pinned GeForge skills when task is non-trivial (>= 20 chars)
+            if chosen.len() < 3 && !bot_enabled_skills.is_empty() && effective_user_prompt.trim().len() >= 20 {
+                let bot_skill_pool: Vec<SkillMetadata> = skills
+                    .iter()
+                    .filter(|s| s.active_winner && bot_enabled_skills.iter().any(|n| n.eq_ignore_ascii_case(&s.name)))
+                    .cloned()
+                    .collect();
+                for ranked in search_skills_ranked(&bot_skill_pool, &effective_user_prompt, 2) {
+                    if !chosen.iter().any(|c| c.name == ranked.name) {
+                        chosen.push(ranked);
+                        if chosen.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for sk in chosen {
+                if let Ok(detail) = load_skill_detail(Path::new(&sk.source_path)) {
+                    initial_skills_bytes += detail.instructions_markdown.len();
+                    self.record_loaded_skill(&run_id, &sk.name, detail.instructions_markdown.len());
+                    loaded_skill_names.push(sk.name.clone());
+                    harness_context_parts.push(format!(
+                        "Activated Skill [{} — {}]:\n{}",
+                        sk.name,
+                        sk.description,
+                        detail.instructions_markdown.chars().take(6000).collect::<String>()
+                    ));
+                }
+            }
+            if total_active > 0 {
+                harness_context_parts.push(format!(
+                    "On-Demand Skill Catalog: {total_active} skills installed locally. Do NOT load skills unless specifically relevant; if specialized guidance is needed, call search_skills(query) first and load_skill(name) only for the 1-2 needed skills."
+                ));
+            }
+        }
+
+        let mut bot_slugs_or_names: HashSet<String> = HashSet::new();
+        if let Ok(all_bots) = list_all_bots(&self.db) {
+            for b in &all_bots {
+                bot_slugs_or_names.insert(b.name.to_ascii_lowercase());
+                bot_slugs_or_names.insert(b.slug.to_ascii_lowercase());
+            }
+            let other_bots: Vec<&BotProfile> = all_bots
+                .iter()
+                .filter(|b| b.id != resolved_bot_id)
+                .collect();
+            if !other_bots.is_empty() {
+                let roster = other_bots
+                    .iter()
+                    .map(|b| {
+                        format!(
+                            "- {} (slug: {}, id: {}): {}",
+                            b.name,
+                            b.slug,
+                            b.id,
+                            b.system_prompt.chars().take(120).collect::<String>()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                harness_context_parts.push(format!(
+                    "Studio Team Bots Available for Ping & Delegation (via delegate_subagents):\n{roster}\nWhen the user @mentions a bot, uses /teamwork or /swarm, or genuinely benefits from specialist help, call delegate_subagents ONCE per specialist needed (never ping yourself or repeatedly re-ping the same bot for the same task) and incorporate their returned reports in your reply."
+                ));
+
+                let mut pinged: Vec<String> = Vec::new();
+                for b in &other_bots {
+                    let mention_name = format!("@{}", b.name.to_lowercase());
+                    let mention_slug = format!("@{}", b.slug.to_lowercase());
+                    if trimmed_prompt_lower.contains(&mention_name) || trimmed_prompt_lower.contains(&mention_slug) {
+                        pinged.push(format!("{} (slug: {})", b.name, b.slug));
+                    }
+                }
+                if !pinged.is_empty() {
+                    harness_context_parts.push(format!(
+                        "DIRECT BOT PING DETECTED: The user explicitly pinged {}. You MUST delegate their task using delegate_subagents and report their exact findings back to the user.",
+                        pinged.join(", ")
+                    ));
+                }
+            }
+        }
+
+        let (init_live_mode, _) = self.get_live_policy(&run_id, &effective_exec_mode, &effective_perm_profile);
+        if matches!(init_live_mode, ExecutionMode::PlanOnly) {
+            let extra = if goal_active {
+                " Note: /plan is combined with /goal — complete the structured milestone plan via update_plan WITHOUT modifying files or running mutations yet; execution begins only after switching out of Plan mode."
+            } else {
+                ""
+            };
+            harness_context_parts.push(format!(
+                "PLAN ONLY MODE ACTIVE: Do NOT modify files or execute destructive commands. Analyze carefully, call update_plan with concrete numbered steps, and present a clear step-by-step plan waiting for confirmation.{extra}"
+            ));
+        } else if goal_active {
+            harness_context_parts.push(
+                "AUTONOMOUS GOAL MODE ACTIVE: Break the user's goal into 3-8 actionable milestones via update_plan immediately, execute step by step without stopping halfway, verify every claim or change using real tools/tests, and finish cleanly once all plan steps are done."
+                    .into(),
+            );
+        } else {
+            harness_context_parts.push(
+                "ACTIVE EXECUTION MODE: Do NOT stop after creating a plan or outline. Only call update_plan if the task genuinely benefits from step tracking, and IMMEDIATELY perform the requested file creation, edits, searches, commands, or computer actions until completed and verified."
+                    .into(),
+            );
+        }
+
+        if boost_active {
+            harness_context_parts.push(
+                "BOOST MODE ACTIVE (/boost): Be extra thorough, inspect edge cases, validate every change with real tests/readbacks before concluding."
+                    .into(),
+            );
+        }
+        if teamwork_active {
+            harness_context_parts.push(
+                "TEAMWORK MODE ACTIVE (/teamwork): Assign concrete subtasks to Studio bots via delegate_subagents, await their reports, verify integration, and summarize every bot's report."
+                    .into(),
+            );
+        }
+        if swarm_active {
+            harness_context_parts.push(
+                "SWARM MODE ACTIVE (/swarm): Split the goal into parallel waves across up to 3 specialized workers/bots simultaneously via delegate_subagents and synthesize all verified findings."
+                    .into(),
+            );
+        }
+        if browser_active {
+            harness_context_parts.push(
+                "BROWSER AUTOMATION MODE (/browser): Use browser_run with explicit navigation, DOM extraction, interactions, and citations/screenshots."
+                    .into(),
+            );
+        }
+        if council_active {
+            harness_context_parts.push(
+                "MULTI-BOT COUNCIL MODE (/council): You are synthesizing peer drafts and critiques from the Studio Council bots. Weigh disagreements objectively, verify concrete facts, and deliver a clear consensus verdict."
+                    .into(),
+            );
+        }
+        if nightshift_active {
+            harness_context_parts.push(
+                "NIGHTSHIFT AUTONOMOUS MODE (/nightshift): Execute scheduled background work thoroughly without waiting, avoid destructive actions, verify with tests/checks, and produce a concise briefing summary."
+                    .into(),
+            );
+        }
+        if computer_active {
+            harness_context_parts.push(
+                "COMPUTER USE REAL WINDOWS DESKTOP RULE (/computer): Execute directly with `computer_use` on Step 1 without pausing for a long prose plan (only call `update_plan` on complex 4+ step flows while ALSO invoking the first `computer_use` call in the same turn). To open an app, call computer_use(action='discover_apps', query=...) or computer_use(action='launch_app', app=...). To inspect the screen, call capture_screen or snapshot. Pass skip_vision=true when UIA/DOM state already confirms the action.".into(),
+            );
+        }
+        if effective_reasoning_effort == "low" {
+            harness_context_parts.push(
+                "LOW REASONING MODE (FAST): Keep reasoning concise (at most 1-2 brief sentences per step) and invoke tools or deliver the final verified reply immediately without multi-paragraph deliberation.".into(),
+            );
+        }
+        if auto_verify_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
+            harness_context_parts.push(
+                "AUTO-VERIFY ACTIVE: After completing file edits in the workspace, you MUST run a post-edit verification check before concluding — run tests/typecheck/build via terminal_exec, and if UI or browser preview changes were made, call verify_ui to inspect Desktop & Mobile layout, console errors, and network failures."
+                    .into(),
+            );
+        }
+        if let Some(ref pid) = normalized_browser_profile_id {
+            harness_context_parts.push(format!(
+                "DEFAULT BROWSER PROFILE: Default browser profile_id for this run is '{pid}'. browser_run, computer_use, and verify_ui automatically use this profile unless explicitly overridden."
+            ));
+        }
+        for mem_section in load_memory_brain_sections(&self.db, req.workspace_root.as_deref()) {
+            harness_context_parts.push(mem_section);
+        }
+        if let Ok(enabled_mcp) = load_mcp_records(&self.db, true) {
+            if !enabled_mcp.is_empty() {
+                let mut mcp_lines = Vec::new();
+                for rec in &enabled_mcp {
+                    let snap_opt = match self.mcp.get_snapshot(&rec.id) {
+                        Some(s) if s.connected => Some(s),
+                        _ => self.mcp.ensure_connected(Some(&self.db), rec, 6_000).await.ok(),
+                    };
+                    if let Some(snap) = snap_opt {
+                        let tool_names: Vec<&str> = snap.tools.iter().take(45).map(|t| t.name.as_str()).collect();
+                        let more = if snap.tools.len() > 45 {
+                            format!(" (+{} more)", snap.tools.len() - 45)
+                        } else {
+                            String::new()
+                        };
+                        mcp_lines.push(format!(
+                            "- {} (transport: {}, status: {}): tools = [{}]{}",
+                            rec.name,
+                            rec.transport,
+                            snap.status,
+                            tool_names.join(", "),
+                            more
+                        ));
+                    } else {
+                        let status = self
+                            .mcp
+                            .get_snapshot(&rec.id)
+                            .and_then(|s| s.last_error)
+                            .or_else(|| rec.last_status.clone())
+                            .unwrap_or_else(|| "Pending/Disconnected".into());
+                        mcp_lines.push(format!(
+                            "- {} (transport: {}, status: {})",
+                            rec.name, rec.transport, status
+                        ));
+                    }
+                }
+                harness_context_parts.push(format!(
+                    "Connected MCP Connectors ({} enabled):\n{}\nTo inspect parameter schemas or live status for any MCP server, call mcp_list_tools(server_name, query). To execute any MCP tool, call mcp_call(server_name, tool_name, arguments).",
+                    enabled_mcp.len(),
+                    mcp_lines.join("\n")
+                ));
+            }
+        }
+        if let Some(ws) = &req.workspace_root {
+            if let Ok(tree) = build_folder_tree(Path::new(ws), 2, 80) {
+                harness_context_parts.push(format!(
+                    "Selected local project folder ({ws}) structure summary:\n{}",
+                    serde_json::to_string(&tree).unwrap_or_default()
+                ));
+            }
+        } else {
+            harness_context_parts.push(
+                "Workspace status: You are running inside Gemini Bots Studio on the user's Windows desktop with no project folder attached yet. \
+                 You STILL have full access to web_search, free_api_search (1,151+ keyless REST APIs), free_api_request, browser_run, computer_use (real Windows desktop / visible browser), terminal_exec, skills, and MCP connectors (mcp_list_tools / mcp_call). \
+                 Never claim you are 'just an AI model with no tools' or lack internet/tools — inspect your function declarations and call the appropriate tool directly."
+                    .into(),
+            );
+        }
+
+        let att_meta = build_attachments_meta(&req.attachments);
+
+        let default_max_steps = if boost_active || goal_active || swarm_active || teamwork_active || computer_active {
+            28
+        } else {
+            24
+        };
+        let max_steps = req.max_steps.unwrap_or(default_max_steps);
+
+        {
+            let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+                params![
+                    req.conversation_id,
+                    req.user_prompt.chars().take(60).collect::<String>(),
+                    resolved_bot_id,
+                    bot_version,
+                    req.workspace_root,
+                    req.provider_id,
+                    req.model_id,
+                    now
+                ],
+            )?;
+            let conv_title_preview: String = req
+                .user_prompt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(60)
+                .collect();
+            if !conv_title_preview.is_empty() {
+                conn.execute(
+                    "UPDATE conversations SET title = CASE WHEN LOWER(TRIM(title)) = 'new chat' OR TRIM(title) = '' THEN ?2 ELSE title END, workspace_root = COALESCE(?3, workspace_root), bot_id = ?4, provider_id = ?5, model_id = ?6, updated_at = ?7 WHERE id = ?1",
+                    params![
+                        req.conversation_id,
+                        conv_title_preview,
+                        req.workspace_root,
+                        resolved_bot_id,
+                        req.provider_id,
+                        req.model_id,
+                        now
+                    ],
+                )?;
+            }
+            if req.existing_user_msg_id.is_none() {
+                conn.execute(
+                    "INSERT INTO messages(id, conversation_id, role, content, attachments_json, created_at) VALUES (?1,?2,'user',?3,?4,?5)",
+                    params![
+                        format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                        req.conversation_id,
+                        req.user_prompt,
+                        serde_json::to_string(&att_meta)?,
+                        now
+                    ],
+                )?;
+            }
+            let eff_mode_str = serde_json::to_string(&effective_exec_mode)?;
+            let eff_perm_str = serde_json::to_string(&effective_perm_profile)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_cost_usd, max_steps, status, started_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'running',?14)",
+                params![
+                    run_id,
+                    req.conversation_id,
+                    req.workspace_root,
+                    resolved_bot_id,
+                    bot_version,
+                    eff_mode_str.trim_matches('"'),
+                    eff_perm_str.trim_matches('"'),
+                    req.provider_id,
+                    req.model_id,
+                    req.user_prompt,
+                    "Verify with evidence",
+                    req.max_cost_usd,
+                    max_steps as i64,
+                    now
+                ],
+            )?;
+            conn.execute(
+                "UPDATE runs
+                 SET status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,
+                     started_at = CASE WHEN status = 'queued' THEN ?2 ELSE started_at END,
+                     goal = ?3,
+                     execution_mode = ?4,
+                     permission_profile = ?5,
+                     max_steps = ?6,
+                     bot_id = ?7,
+                     bot_version = ?8
+                 WHERE id = ?1 AND status IN ('queued', 'running')",
+                params![
+                    run_id,
+                    now,
+                    req.user_prompt,
+                    eff_mode_str.trim_matches('"'),
+                    eff_perm_str.trim_matches('"'),
+                    max_steps as i64,
+                    resolved_bot_id,
+                    bot_version,
+                ],
+            )?;
+            let cur_db_status: Option<String> = conn
+                .query_row("SELECT status FROM runs WHERE id = ?1 LIMIT 1", params![run_id], |r| r.get(0))
+                .ok();
+            if cur_db_status.as_deref() == Some("canceled") {
+                return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
+            }
+        }
+
+        let _ = self.emit_event(
+            &run_id,
+            "run_started",
+            Some(&bot_name),
+            None,
+            &format!("{bot_name} started task"),
+            None,
+            json!({
+                "model": req.model_id,
+                "provider": req.provider_id,
+                "skills": loaded_skill_names,
+                "expanded_prompt": expanded_custom_prompt
+                    .as_ref()
+                    .map(|(cmd, _)| json!({ "slug": cmd.slug, "path": cmd.path })),
+            }),
+        );
+        if !loaded_skill_names.is_empty() {
+            let _ = self.emit_event(
+                &run_id,
+                "skills_loaded",
+                Some(&bot_name),
+                None,
+                &format!("Skills loaded on demand ({}): {}", loaded_skill_names.len(), loaded_skill_names.join(", ")),
+                None,
+                json!({ "skills": loaded_skill_names, "skills_bytes": initial_skills_bytes }),
+            );
+        }
+
+        if slash_learn {
+            let raw_after = extract_slash_learn_body(&req.user_prompt).unwrap_or_default();
+            let raw_after = raw_after.trim();
+            let (mem_scope, mem_rule) = if raw_after.to_ascii_lowercase().starts_with("global:") {
+                ("global".to_string(), raw_after[7..].trim().to_string())
+            } else if let Some(ws) = req.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                (format!("workspace:{ws}"), raw_after.to_string())
+            } else {
+                ("global".to_string(), raw_after.to_string())
+            };
+
+            let (reply_text, mem_payload) = if mem_rule.is_empty() {
+                let existing = load_memory_brain_sections(&self.db, req.workspace_root.as_deref());
+                let listing = if existing.is_empty() {
+                    "No learned memory rules saved yet. Usage: `/learn <rule>` (saves to workspace memory) or `/learn global: <rule>` (saves globally).".to_string()
+                } else {
+                    format!("Active Memory & Learned Rules:\n\n{}", existing.join("\n\n"))
+                };
+                (listing, Value::Null)
+            } else {
+                let (mem_id, mem_key) = save_learn_rule(&self.db, &mem_scope, &mem_rule)?;
+                let _ = self.emit_event(
+                    &run_id,
+                    "memory_saved",
+                    Some(&bot_name),
+                    None,
+                    &format!("Learned rule saved to {mem_scope}: {mem_key}"),
+                    None,
+                    json!({ "id": mem_id, "scope": mem_scope, "key": mem_key, "value": mem_rule }),
+                );
+                let msg = format!(
+                    "Saved to persistent memory (`{mem_scope}` / `{mem_key}`):\n> {mem_rule}\n\nThis rule will automatically guide future turns."
+                );
+                (
+                    msg,
+                    json!({ "id": mem_id, "scope": mem_scope, "key": mem_key, "value": mem_rule }),
+                )
+            };
+
+            let end = Utc::now().to_rfc3339();
+            self.run_telemetry.lock().unwrap().remove(&run_id);
+            self.live_policies.lock().unwrap().remove(&run_id);
+            self.cancel_flags.lock().unwrap().remove(&run_id);
+            {
+                let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                conn.execute(
+                    "INSERT INTO messages(id, conversation_id, role, content, bot_id, bot_name, created_at) VALUES (?1,?2,'assistant',?3,?4,?5,?6)",
+                    params![
+                        format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                        req.conversation_id,
+                        reply_text,
+                        resolved_bot_id,
+                        bot_name,
+                        end
+                    ],
+                )?;
+                conn.execute(
+                    "UPDATE runs SET status='completed', partial_response=?2, ended_at=?3 WHERE id=?1",
+                    params![run_id, reply_text, end],
+                )?;
+            }
+            let _ = self.emit_event(
+                &run_id,
+                "run_completed",
+                Some(&bot_name),
+                None,
+                "Memory rule processed",
+                None,
+                json!({
+                    "content": reply_text,
+                    "bot_id": resolved_bot_id,
+                    "bot_name": bot_name,
+                    "memory": mem_payload,
+                    "reasoning_effort": effective_reasoning_effort,
+                    "adaptive_mode": adaptive_mode,
+                    "tokens_per_sec": 0.0,
+                    "ttft_ms": 0,
+                    "thinking_ms": 0,
+                    "llm_ms": 0,
+                    "tool_ms": 0,
+                    "total_ms": run_started_instant.elapsed().as_millis() as u64,
+                }),
+            );
+            let _ = crate::analytics::record_run_metric(
+                &self.db,
+                &crate::analytics::RunMetricInput {
+                    run_id: run_id.clone(),
+                    conversation_id: Some(req.conversation_id.clone()),
+                    workspace_root: original_workspace_root.clone(),
+                    provider_id: req.provider_id.clone(),
+                    model_id: req.model_id.clone(),
+                    reasoning_effort: requested_reasoning_effort.clone(),
+                    status: "completed".to_string(),
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                    cost_usd: 0.0,
+                    tokens_per_sec: 0.0,
+                    ttft_ms: 0,
+                    thinking_ms: 0,
+                    llm_ms: 0,
+                    tool_ms: 0,
+                    total_ms: run_started_instant.elapsed().as_millis() as u64,
+                    error_message: None,
+                },
+            );
+            return Ok(json!({
+                "run_id": run_id,
+                "status": "completed",
+                "content": reply_text,
+                "bot_id": resolved_bot_id,
+                "bot_name": bot_name,
+                "memory": mem_payload,
+            }));
+        }
+
+        if computer_active {
+            let st = self.desktop.set_phase(
+                "planning",
+                "blue",
+                &format!("{bot_name} · Planning computer steps..."),
+                Some(&bot_name),
+            );
+            let _ = self.emit_event(
+                &run_id,
+                "computer_updated",
+                Some(&bot_name),
+                None,
+                "Planning desktop steps with Blue glow",
+                None,
+                json!({
+                    "mode": st.mode,
+                    "active": st.active,
+                    "phase": st.phase,
+                    "glow_mode": st.glow_mode,
+                    "desktop_name": st.desktop_name,
+                    "visible_in_ui": st.visible_in_ui,
+                    "cursor_x": st.cursor_x,
+                    "cursor_y": st.cursor_y,
+                    "screen_cursor_x": st.screen_cursor_x,
+                    "screen_cursor_y": st.screen_cursor_y,
+                    "cursor_action": st.cursor_action,
+                    "action_badge": st.action_badge,
+                    "active_bot_name": st.active_bot_name,
+                    "mon_x": st.mon_x,
+                    "mon_y": st.mon_y,
+                    "mon_width": st.mon_width,
+                    "mon_height": st.mon_height,
+                    "mon_scale": st.mon_scale,
+                }),
+            );
+        }
+
+        let full_system = harness_context_parts
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let mut image_atts: Vec<(String, String)> = Vec::new();
+        let mut text_atts: Vec<(&AttachmentInput, String)> = Vec::new();
+        for a in &req.attachments {
+            let is_img = a.kind.as_deref() == Some("image")
+                || a.mime_type.as_deref().is_some_and(|m| m.starts_with("image/"))
+                || a.content.starts_with("data:image/");
+            if is_img && a.content.starts_with("data:image/") {
+                image_atts.push((a.name.clone(), a.content.clone()));
+            } else {
+                let snippet: String = a.content.chars().take(12000).collect();
+                text_atts.push((a, snippet));
+            }
+        }
+
+        let mut user_content = effective_user_prompt.clone();
+        let injected_tags = self.resolve_prompt_context_tags(ws_path_opt, &effective_user_prompt, &bot_slugs_or_names);
+        if !injected_tags.trim().is_empty() {
+            user_content.push_str("\n\n--- Resolved @Context ---\n");
+            user_content.push_str(&injected_tags);
+        }
+        if !text_atts.is_empty() {
+            let mut att_text = String::from("\n\n--- Attached files ---\n");
+            for (a, snippet) in text_atts {
+                att_text.push_str(&format!("\n[File: {} ({} bytes)]\n{}\n", a.name, a.size, snippet));
+            }
+            user_content.push_str(&att_text);
+        }
+
+        let mut user_content_parts: Option<Vec<Value>> = None;
+        if !image_atts.is_empty() {
+            let native_vision = model_supports_vision(&req.model_id)
+                || (req.provider_id != "gemini_studio" && req.provider_id != "openrouter");
+            if native_vision {
+                let mut parts = vec![json!({ "type": "text", "text": user_content.clone() })];
+                for (_name, data_url) in &image_atts {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": { "url": data_url }
+                    }));
+                }
+                user_content_parts = Some(parts);
+            } else {
+                let _ = self.emit_event(
+                    &run_id,
+                    "vision_analyzing",
+                    Some(&bot_name),
+                    None,
+                    &format!("Explaining {} attached image(s) for coding model...", image_atts.len()),
+                    None,
+                    json!({ "image_count": image_atts.len() }),
+                );
+                match explain_images_with_vision_model(&self.db, &image_atts, &req.user_prompt).await {
+                    Ok(explanation) => {
+                        let names: Vec<&str> = image_atts.iter().map(|(n, _)| n.as_str()).collect();
+                        user_content.push_str(&format!(
+                            "\n\n[Attached Image(s): {} — Verified Visual Description from Gemini Vision]:\n{}\n\nUse the verified visual description above directly to answer the user's prompt. Do NOT state that you cannot view images.\n",
+                            names.join(", "),
+                            explanation
+                        ));
+                    }
+                    Err(err) => {
+                        let names: Vec<&str> = image_atts.iter().map(|(n, _)| n.as_str()).collect();
+                        user_content.push_str(&format!(
+                            "\n\n[Attached image(s): {} — automatic vision bridge failed: {}]\n",
+                            names.join(", "),
+                            err
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut msgs = vec![ChatMessagePayload {
+            role: "system".into(),
+            content: full_system.clone(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        msgs.extend(history_msgs);
+        msgs.push(ChatMessagePayload {
+            role: "user".into(),
+            content: user_content,
+            reasoning_content: None,
+            content_parts: user_content_parts,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+
+        if council_active && !matches!(init_live_mode, ExecutionMode::PlanOnly) {
+            if let Some((transcript, reports)) = self
+                .run_council_debate_rounds(
+                    &run_id,
+                    &req.provider_id,
+                    &req.model_id,
+                    &resolved_bot_id,
+                    &bot_name,
+                    &req.user_prompt,
+                    req.workspace_root.as_deref(),
+                    &cancel_rx,
+                )
+                .await
+            {
+                if let Ok(mut map) = self.run_telemetry.lock() {
+                    if let Some(t) = map.get_mut(&run_id) {
+                        t.worker_reports.extend(reports);
+                    }
+                }
+                msgs.push(ChatMessagePayload {
+                    role: "system".into(),
+                    content: format!(
+                        "{transcript}\n\nNow act as Council Chair ({bot_name}) in Round 3 (Consensus Synthesis): resolve any conflicts, inspect/verify code or tools if needed, and present the clearest final verdict & implementation."
+                    ),
+                    reasoning_content: None,
+                    content_parts: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                });
+            }
+        }
+
+        let trimmed_lower = req.user_prompt.trim().to_lowercase();
+        let is_trivial_greeting = matches!(
+            trimmed_lower.as_str(),
+            "salom" | "assalomu alaykum" | "rahmat" | "hi" | "hello" | "hey" | "ok" | "thanks"
+        );
+        let tools = if is_trivial_greeting && req.workspace_root.is_none() {
+            Vec::new()
+        } else {
+            Self::coding_tool_definitions_full(req.workspace_root.is_some())
+        };
+        let tools_schema_json = serde_json::to_string(&tools).unwrap_or_default();
+
+        let mut final_text = String::new();
+        let mut final_reasoning_acc = String::new();
+        let mut final_reasoning: Option<String> = None;
+        let mut final_usage = None;
+        let mut pending_approval: Option<ApprovalRequestPayload> = None;
+        let mut seen_calls: HashMap<String, usize> = HashMap::new();
+        let mut executed_tool_count: usize = 0;
+        let mut empty_recovery_count: usize = 0;
+        let mut called_update_plan = false;
+        let mut executed_action_or_write = false;
+        let mut plan_nudge_count: usize = 0;
+        let mut auto_verify_nudge_count: usize = 0;
+        let mut computer_plan_transitioned = false;
+        let mut model_ctx_limit: Option<u64> = {
+            let conn = self.db.conn.lock().ok();
+            conn.and_then(|c| {
+                c.query_row(
+                    "SELECT metadata_json FROM model_catalog_cache WHERE provider_id=?1 AND model_id=?2 LIMIT 1",
+                    params![req.provider_id, req.model_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("context_length").and_then(|x| x.as_u64()))
+            })
+        };
+        let _ = &mut model_ctx_limit;
+
+        let mut agg_prompt_tokens: u64 = 0;
+        let mut agg_completion_tokens: u64 = 0;
+        let mut agg_total_tokens: u64 = 0;
+        let mut agg_cost_usd: f64 = 0.0;
+        let mut total_llm_ms: u64 = 0;
+        let mut total_tool_ms: u64 = 0;
+        let mut total_thinking_ms: u64 = 0;
+        let mut first_ttft_ms: Option<u64> = None;
+        let mut last_step_effort: String = effective_reasoning_effort.clone();
+        let mut inspected_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let prompt_file_refs: Vec<String> = effective_user_prompt
+            .split_whitespace()
+            .filter_map(|raw| {
+                let clean = raw
+                    .trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/' && c != '\\')
+                    .replace('\\', "/");
+                let base = clean.rsplit('/').next().unwrap_or(&clean);
+                let dot = base.rfind('.')?;
+                let stem = &base[..dot];
+                let ext = &base[dot + 1..];
+                if !stem.is_empty()
+                    && (1..=10).contains(&ext.len())
+                    && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                    && clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+                {
+                    Some(clean.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let prompt_looks_direct_qa = req.workspace_root.is_none()
+            && prompt_file_refs.is_empty()
+            && !computer_active
+            && !browser_active
+            && {
+                let pl = effective_user_prompt.to_ascii_lowercase();
+                pl.contains("answer directly")
+                    || pl.contains("without tools")
+                    || pl.contains("no tools")
+                    || (pl.contains('?')
+                        && !pl.contains("pick ")
+                        && !pl.contains("choose ")
+                        && !pl.contains("ask ")
+                        && !pl.contains("http://")
+                        && !pl.contains("https://")
+                        && !pl.contains("mcp_")
+                        && !pl.contains("search_web")
+                        && !pl.contains("run ")
+                        && !pl.contains("execute ")
+                        && !pl.contains("open ")
+                        && !pl.contains("check file")
+                        && !pl.contains("read ")
+                        && !pl.contains("edit ")
+                        && !pl.contains("write "))
+            };
+
+        for step in 0..max_steps {
+            if *cancel_rx.borrow() {
+                if computer_active {
+                    let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
+                }
+                self.run_telemetry.lock().unwrap().remove(&run_id);
+                return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
+            }
+
+            let loaded_skills_placeholder = {
+                let bytes = self
+                    .run_telemetry
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&run_id).map(|t| t.loaded_skills_bytes))
+                    .unwrap_or(0);
+                "x".repeat(bytes)
+            };
+
+            // Auto-compaction check at 75% usable input budget
+            if let Some(limit) = model_ctx_limit {
+                let conv_joined = msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+                // `full_system` already embeds `Workspace Project Rules` (`ws_rules_opt`), so pass "" for `rules_text` to avoid double-counting.
+                let bd = compute_context_breakdown_with_rules(
+                    &req.model_id,
+                    Some(limit),
+                    8000,
+                    &full_system,
+                    "",
+                    &conv_joined,
+                    &loaded_skills_placeholder,
+                    &tools_schema_json,
+                    "",
+                    "",
+                    final_usage.clone(),
+                );
+                if bd.soft_warn_75 && msgs.len() > 4 {
+                    let turns: Vec<CompactableTurn> = msgs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| CompactableTurn {
+                            id: format!("turn_{i}"),
+                            role: m.role.clone(),
+                            content: m.content.clone(),
+                            tool_call_id: m.tool_call_id.clone(),
+                            has_pending_tool_call: m.role == "assistant"
+                                && m.tool_calls.as_ref().is_some_and(|v| !v.is_empty()),
+                        })
+                        .collect();
+                    let (changed_files, last_test) = self
+                        .run_telemetry
+                        .lock()
+                        .ok()
+                        .and_then(|m| {
+                            m.get(&run_id)
+                                .map(|t| (t.changed_files.clone(), t.last_test.clone()))
+                        })
+                        .unwrap_or_default();
+                    if let Ok(cp) = compact_conversation_for_run(
+                        &self.db,
+                        Some(&run_id),
+                        &req.conversation_id,
+                        &turns,
+                        changed_files,
+                        last_test,
+                    ) {
+                        let _ = self.emit_event(
+                            &run_id,
+                            "context_compacted",
+                            Some(&bot_name),
+                            None,
+                            &format!("Context compacted automatically ({} -> {} tok)", cp.tokens_before, cp.tokens_after),
+                            None,
+                            json!({ "tokens_before": cp.tokens_before, "tokens_after": cp.tokens_after }),
+                        );
+                        let cp_json = serde_json::to_string(&cp.checkpoint).unwrap_or_default();
+                        msgs = rebuild_compacted_messages(&msgs, &cp_json);
+                    }
+                }
+            }
+
+            // Preserve user's explicitly selected model; only switch to a vision model on turns carrying raw image attachments when the selected model lacks vision.
+            let has_attached_images_in_turn =
+                step == 0 && !image_atts.is_empty() && msgs.last().is_some_and(|m| m.content_parts.is_some());
+            let step_model_id = if has_attached_images_in_turn
+                && req.provider_id == "gemini_studio"
+                && !model_supports_vision(&req.model_id)
+            {
+                "gemini-4-hydrogen".to_string()
+            } else {
+                req.model_id.clone()
+            };
+
+            if step > 0 && computer_active && !computer_plan_transitioned {
+                computer_plan_transitioned = true;
+                let st = self.desktop.set_phase(
+                    "executing",
+                    "blue",
+                    &format!("{bot_name} · Executing computer steps..."),
+                    Some(&bot_name),
+                );
+                let _ = self.emit_event(
+                    &run_id,
+                    "computer_updated",
+                    Some(&bot_name),
+                    None,
+                    "Executing desktop steps with Blue glow",
+                    None,
+                    json!({
+                        "mode": st.mode,
+                        "active": st.active,
+                        "phase": st.phase,
+                        "glow_mode": st.glow_mode,
+                        "desktop_name": st.desktop_name,
+                        "visible_in_ui": st.visible_in_ui,
+                        "cursor_x": st.cursor_x,
+                        "cursor_y": st.cursor_y,
+                        "screen_cursor_x": st.screen_cursor_x,
+                        "screen_cursor_y": st.screen_cursor_y,
+                        "cursor_action": st.cursor_action,
+                        "action_badge": st.action_badge,
+                        "active_bot_name": st.active_bot_name,
+                        "mon_x": st.mon_x,
+                        "mon_y": st.mon_y,
+                        "mon_width": st.mon_width,
+                        "mon_height": st.mon_height,
+                        "mon_scale": st.mon_scale,
+                    }),
+                );
+            }
+
+            let step_reasoning_effort: String = if adaptive_mode {
+                let has_uninspected_prompt_files = !prompt_file_refs.is_empty()
+                    && prompt_file_refs.iter().any(|f| {
+                        !inspected_paths
+                            .iter()
+                            .any(|ip| ip == f || ip.ends_with(&format!("/{f}")))
+                    });
+                if tools.is_empty() || (executed_tool_count == 0 && prompt_looks_direct_qa) {
+                    "medium".to_string()
+                } else if executed_tool_count > 0 && !has_uninspected_prompt_files {
+                    "medium".to_string()
+                } else {
+                    "low".to_string()
+                }
+            } else {
+                requested_reasoning_effort.clone()
+            };
+            last_step_effort = step_reasoning_effort.clone();
+
+            let step_max_tokens = req.max_tokens.map(|m| m as u64).unwrap_or_else(|| {
+                let base = resolve_studio_model_route(&step_model_id)
+                    .max_output_tokens
+                    .max(16_384);
+                if step_reasoning_effort == "low" && computer_active {
+                    base.min(6_144)
+                } else {
+                    base
+                }
+            });
+
+            let _ = self.emit_event(
+                &run_id,
+                "turn_thinking",
+                Some(&bot_name),
+                None,
+                &format!("{bot_name} thinking (step {})...", step + 1),
+                None,
+                json!({
+                    "step": step + 1,
+                    "step_index": step,
+                    "model": step_model_id,
+                    "reasoning_effort": step_reasoning_effort,
+                    "adaptive_mode": adaptive_mode,
+                }),
+            );
+
+            let run_id_ref = run_id.clone();
+            let bot_ref = bot_name.clone();
+            let mut cancel_watch = cancel_rx.clone();
+            let mut need_step_divider = !final_reasoning_acc.is_empty();
+            let step_llm_start = std::time::Instant::now();
+            let step_ttft_cell: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+            let step_content_start_cell: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+            let step_reasoning_seen_cell: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+            let ttft_c1 = Arc::clone(&step_ttft_cell);
+            let content_c1 = Arc::clone(&step_content_start_cell);
+            let reasoning_c1 = Arc::clone(&step_reasoning_seen_cell);
+            let stream_fut = chat_completion_stream_with_reasoning(
+                &self.db,
+                &req.provider_id,
+                &step_model_id,
+                &msgs,
+                &tools,
+                step_max_tokens,
+                req.temperature,
+                Some(step_reasoning_effort.as_str()),
+                |delta| {
+                    let elapsed = step_llm_start.elapsed().as_millis() as u64;
+                    if let Ok(mut g) = ttft_c1.lock() {
+                        if g.is_none() {
+                            *g = Some(elapsed);
+                        }
+                    }
+                    match delta {
+                        StreamDelta::Content(tok) => {
+                            if let Ok(mut cg) = content_c1.lock() {
+                                if cg.is_none() {
+                                    *cg = Some(elapsed);
+                                }
+                            }
+                            let _ = self.emit_event(
+                                &run_id_ref,
+                                "token_delta",
+                                Some(&bot_ref),
+                                None,
+                                "Response stream",
+                                None,
+                                json!({ "delta": tok }),
+                            );
+                        }
+                        StreamDelta::Reasoning(rtok) => {
+                            if let Ok(mut rg) = reasoning_c1.lock() {
+                                *rg = true;
+                            }
+                            let out_tok = if need_step_divider {
+                                need_step_divider = false;
+                                format!("\n\n{rtok}")
+                            } else {
+                                rtok
+                            };
+                            let _ = self.emit_event(
+                                &run_id_ref,
+                                "reasoning_delta",
+                                Some(&bot_ref),
+                                None,
+                                "Reasoning stream",
+                                None,
+                                json!({ "delta": out_tok }),
+                            );
+                        }
+                    }
+                },
+            );
+            let mut comp = tokio::select! {
+                _ = async {
+                    while !*cancel_watch.borrow() {
+                        if cancel_watch.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => {
+                    if computer_active {
+                        let _ = self.desktop.set_phase("idle", "none", "Canceled", Some(&bot_name));
+                    }
+                    self.run_telemetry.lock().unwrap().remove(&run_id);
+                    let _ = crate::analytics::record_run_metric(
+                        &self.db,
+                        &crate::analytics::RunMetricInput {
+                            run_id: run_id.clone(),
+                            conversation_id: Some(req.conversation_id.clone()),
+                            workspace_root: original_workspace_root.clone(),
+                            provider_id: req.provider_id.clone(),
+                            model_id: req.model_id.clone(),
+                            reasoning_effort: requested_reasoning_effort.clone(),
+                            status: "canceled".to_string(),
+                            prompt_tokens: agg_prompt_tokens,
+                            completion_tokens: agg_completion_tokens,
+                            total_tokens: agg_total_tokens,
+                            cost_usd: agg_cost_usd,
+                            tokens_per_sec: 0.0,
+                            ttft_ms: first_ttft_ms.unwrap_or(0),
+                            thinking_ms: total_thinking_ms,
+                            llm_ms: total_llm_ms,
+                            tool_ms: total_tool_ms,
+                            total_ms: run_started_instant.elapsed().as_millis() as u64,
+                            error_message: None,
+                        },
+                    );
+                    return Ok(json!({ "run_id": run_id, "status": RunStatus::Canceled.as_str() }));
+                }
+                res = stream_fut => res,
+            };
+
+            // If native multimodal + tools failed on step 0, transparently fall back to visual bridge explanation
+            if comp.is_err() && step == 0 && !image_atts.is_empty() {
+                if let Some(last_u) = msgs.last_mut() {
+                    if last_u.role == "user" && last_u.content_parts.is_some() {
+                        last_u.content_parts = None;
+                        if let Ok(explanation) = explain_images_with_vision_model(&self.db, &image_atts, &req.user_prompt).await {
+                            let names: Vec<&str> = image_atts.iter().map(|(n, _)| n.as_str()).collect();
+                            last_u.content.push_str(&format!(
+                                "\n\n--- Visual analysis of attached image(s): {} ---\n{}\n",
+                                names.join(", "),
+                                explanation
+                            ));
+                            let run_id_ref2 = run_id.clone();
+                            let bot_ref2 = bot_name.clone();
+                            comp = chat_completion_stream_with_reasoning(
+                                &self.db,
+                                &req.provider_id,
+                                &step_model_id,
+                                &msgs,
+                                &tools,
+                                step_max_tokens,
+                                req.temperature,
+                                Some(step_reasoning_effort.as_str()),
+                                |delta| match delta {
+                                    StreamDelta::Content(tok) => {
+                                        let _ = self.emit_event(&run_id_ref2, "token_delta", Some(&bot_ref2), None, "Response stream", None, json!({ "delta": tok }));
+                                    }
+                                    StreamDelta::Reasoning(rtok) => {
+                                        let _ = self.emit_event(&run_id_ref2, "reasoning_delta", Some(&bot_ref2), None, "Reasoning stream", None, json!({ "delta": rtok }));
+                                    }
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+
+            let step_llm_ms = step_llm_start.elapsed().as_millis().max(1) as u64;
+            let res = match comp {
+                Ok(r) => r,
+                Err(e) => {
+                    let err_str = e.to_string();
+                    let telemetry_err = self.run_telemetry.lock().unwrap().remove(&run_id);
+                    self.live_policies.lock().unwrap().remove(&run_id);
+                    self.cancel_flags.lock().unwrap().remove(&run_id);
+                    let saw_comp = computer_active || telemetry_err.map(|t| t.saw_computer_use).unwrap_or(false);
+                    let st_err = self.desktop.set_phase("error", "none", "Failed", Some(&bot_name));
+                    if saw_comp {
+                        let _ = self.emit_event(
+                            &run_id,
+                            "computer_updated",
+                            Some(&bot_name),
+                            None,
+                            "Bot desktop session failed",
+                            None,
+                            json!({
+                                "mode": st_err.mode,
+                                "active": st_err.active,
+                                "phase": st_err.phase,
+                                "glow_mode": st_err.glow_mode,
+                                "desktop_name": st_err.desktop_name,
+                                "visible_in_ui": st_err.visible_in_ui,
+                                "cursor_x": st_err.cursor_x,
+                                "cursor_y": st_err.cursor_y,
+                                "screen_cursor_x": st_err.screen_cursor_x,
+                                "screen_cursor_y": st_err.screen_cursor_y,
+                                "cursor_action": st_err.cursor_action,
+                                "action_badge": st_err.action_badge,
+                                "active_bot_name": st_err.active_bot_name,
+                                "mon_x": st_err.mon_x,
+                                "mon_y": st_err.mon_y,
+                                "mon_width": st_err.mon_width,
+                                "mon_height": st_err.mon_height,
+                                "mon_scale": st_err.mon_scale,
+                            }),
+                        );
+                    }
+                    let end = Utc::now().to_rfc3339();
+                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                    conn.execute(
+                        "UPDATE runs SET status='failed', error_message=?2, ended_at=?3 WHERE id=?1",
+                        params![run_id, err_str, end],
+                    )?;
+                    drop(conn);
+                    let _ = crate::analytics::record_run_metric(
+                        &self.db,
+                        &crate::analytics::RunMetricInput {
+                            run_id: run_id.clone(),
+                            conversation_id: Some(req.conversation_id.clone()),
+                            workspace_root: original_workspace_root.clone(),
+                            provider_id: req.provider_id.clone(),
+                            model_id: req.model_id.clone(),
+                            reasoning_effort: requested_reasoning_effort.clone(),
+                            status: "failed".to_string(),
+                            prompt_tokens: agg_prompt_tokens,
+                            completion_tokens: agg_completion_tokens,
+                            total_tokens: agg_total_tokens,
+                            cost_usd: agg_cost_usd,
+                            tokens_per_sec: 0.0,
+                            ttft_ms: first_ttft_ms.unwrap_or(0),
+                            thinking_ms: total_thinking_ms,
+                            llm_ms: total_llm_ms + step_llm_ms,
+                            tool_ms: total_tool_ms,
+                            total_ms: run_started_instant.elapsed().as_millis() as u64,
+                            error_message: Some(err_str.clone()),
+                        },
+                    );
+                    let _ = self.emit_event(&run_id, "run_failed", Some(&bot_name), None, &err_str, None, json!({}));
+                    return Err(anyhow!(err_str));
+                }
+            };
+
+            let step_ttft_ms = step_ttft_cell
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or(step_llm_ms);
+            if first_ttft_ms.is_none() {
+                first_ttft_ms = Some(step_ttft_ms);
+            }
+            let saw_reasoning_delta = step_reasoning_seen_cell.lock().ok().map(|g| *g).unwrap_or(false);
+            let step_thinking_ms = if saw_reasoning_delta {
+                step_content_start_cell
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .unwrap_or(step_llm_ms)
+            } else if res.reasoning_summary.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                step_ttft_ms
+            } else {
+                0
+            };
+            total_llm_ms = total_llm_ms.saturating_add(step_llm_ms);
+            total_thinking_ms = total_thinking_ms.saturating_add(step_thinking_ms);
+            if let Some(ref u) = res.usage {
+                agg_prompt_tokens = agg_prompt_tokens.saturating_add(u.prompt_tokens);
+                agg_completion_tokens = agg_completion_tokens.saturating_add(u.completion_tokens);
+                agg_total_tokens = agg_total_tokens.saturating_add(if u.total_tokens > 0 {
+                    u.total_tokens
+                } else {
+                    u.prompt_tokens.saturating_add(u.completion_tokens)
+                });
+                agg_cost_usd += u.cost_usd.unwrap_or(0.0);
+            }
+            let step_completion_toks = res.usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+            let step_tps = if step_llm_ms > 0 && step_completion_toks > 0 {
+                (step_completion_toks as f64) / (step_llm_ms as f64 / 1000.0)
+            } else {
+                0.0
+            };
+
+            if let Some(rs) = res
+                .reasoning_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !final_reasoning_acc.is_empty() && !final_reasoning_acc.ends_with("\n\n") {
+                    final_reasoning_acc.push_str("\n\n");
+                }
+                final_reasoning_acc.push_str(rs);
+            } else {
+                let fallback_note = format_step_thinking_fallback(
+                    step + 1,
+                    &step_model_id,
+                    &step_reasoning_effort,
+                    &res.tool_calls,
+                    &res.content,
+                );
+                if !fallback_note.is_empty() {
+                    let emit_chunk = if final_reasoning_acc.is_empty() {
+                        fallback_note
+                    } else {
+                        format!("\n\n{fallback_note}")
+                    };
+                    let _ = self.emit_event(
+                        &run_id,
+                        "reasoning_delta",
+                        Some(&bot_name),
+                        None,
+                        "Reasoning step trace",
+                        None,
+                        json!({ "delta": emit_chunk }),
+                    );
+                    final_reasoning_acc.push_str(&emit_chunk);
+                }
+            }
+            if res.usage.is_some() {
+                final_usage = res.usage.clone();
+            }
+
+            if res.tool_calls.is_empty() {
+                let zero_token_empty = res.content.trim().is_empty()
+                    && res.reasoning_summary.as_deref().unwrap_or("").trim().is_empty()
+                    && res.usage.as_ref().is_some_and(|u| u.completion_tokens == 0);
+                if res.content.trim().is_empty() && empty_recovery_count < 2 && !zero_token_empty {
+                    empty_recovery_count += 1;
+                    msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: "Your previous turn spent its output budget on internal reasoning without producing a tool call or final reply. Immediately call the next needed tool or deliver your complete answer now.".into(),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+                let (step_live_mode, _) = self.get_live_policy(&run_id, &effective_exec_mode, &effective_perm_profile);
+                if computer_active
+                    && step == 0
+                    && !computer_plan_transitioned
+                    && executed_tool_count == 0
+                    && !matches!(step_live_mode, ExecutionMode::PlanOnly)
+                    && !res.content.trim().is_empty()
+                {
+                    computer_plan_transitioned = true;
+                    msgs.push(ChatMessagePayload {
+                        role: "assistant".into(),
+                        content: res.content.clone(),
+                        reasoning_content: res.reasoning_summary.clone(),
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    let st = self.desktop.set_phase(
+                        "executing",
+                        "blue",
+                        &format!("{bot_name} · Executing computer plan..."),
+                        Some(&bot_name),
+                    );
+                    let _ = self.emit_event(
+                        &run_id,
+                        "computer_updated",
+                        Some(&bot_name),
+                        None,
+                        "Executing computer plan with Blue desktop glow",
+                        None,
+                        json!({
+                            "mode": st.mode,
+                            "active": st.active,
+                            "phase": st.phase,
+                            "glow_mode": st.glow_mode,
+                            "desktop_name": st.desktop_name,
+                            "visible_in_ui": st.visible_in_ui,
+                            "cursor_x": st.cursor_x,
+                            "cursor_y": st.cursor_y,
+                            "screen_cursor_x": st.screen_cursor_x,
+                            "screen_cursor_y": st.screen_cursor_y,
+                            "cursor_action": st.cursor_action,
+                            "action_badge": st.action_badge,
+                            "active_bot_name": st.active_bot_name,
+                            "mon_x": st.mon_x,
+                            "mon_y": st.mon_y,
+                            "mon_width": st.mon_width,
+                            "mon_height": st.mon_height,
+                            "mon_scale": st.mon_scale,
+                        }),
+                    );
+                    msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: "Reasoning plan complete. Now execute the desktop or browser steps immediately using `computer_use` or `browser_run`, verify any typed text or active window via readback/snapshot, and report only verified results.".into(),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+                let prompt_l = req.user_prompt.to_lowercase();
+                let asks_workspace_write = [
+                    "write", "create", "edit", "modify", "fix", "add ", "implement", "refactor", "update",
+                    "build", "make", "yoz", "yarat", "tuzat", "qo'sh", "qosh", "o'zgartir", "ozgartir", "qil",
+                    "напиш", "созда", "исправ", "измен", "добав",
+                ]
+                .iter()
+                .any(|kw| prompt_l.contains(kw));
+                let content_l = res.content.to_lowercase();
+                let looks_like_plan = content_l.contains("plan")
+                    || content_l.contains("reja")
+                    || content_l.contains("step 1")
+                    || content_l.contains("1. ");
+                if req.workspace_root.is_some()
+                    && !matches!(step_live_mode, ExecutionMode::PlanOnly)
+                    && !executed_action_or_write
+                    && plan_nudge_count == 0
+                    && empty_recovery_count == 0
+                    && (called_update_plan || (asks_workspace_write && looks_like_plan))
+                {
+                    plan_nudge_count += 1;
+                    msgs.push(ChatMessagePayload {
+                        role: "assistant".into(),
+                        content: res.content.clone(),
+                        reasoning_content: res.reasoning_summary.clone(),
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: "Do not stop at planning. Immediately perform the requested changes in the workspace using `apply_patch`, `edit_file_block`, `edit_file_lines`, or `terminal_exec`, verify the edited files, and then reply with concrete results.".into(),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+                let (edited_any_file, already_verified) = self
+                    .run_telemetry
+                    .lock()
+                    .ok()
+                    .and_then(|m| {
+                        m.get(&run_id)
+                            .map(|t| (!t.changed_files.is_empty(), t.saw_post_edit_verify))
+                    })
+                    .unwrap_or((false, false));
+                if auto_verify_active
+                    && !matches!(step_live_mode, ExecutionMode::PlanOnly)
+                    && edited_any_file
+                    && !already_verified
+                    && auto_verify_nudge_count == 0
+                    && empty_recovery_count == 0
+                    && step + 1 < max_steps
+                {
+                    auto_verify_nudge_count += 1;
+                    let _ = self.emit_event(
+                        &run_id,
+                        "auto_verify_requested",
+                        Some(&bot_name),
+                        None,
+                        "Auto-Verify: requesting post-edit verification",
+                        None,
+                        json!({ "auto_verify": true }),
+                    );
+                    msgs.push(ChatMessagePayload {
+                        role: "assistant".into(),
+                        content: res.content.clone(),
+                        reasoning_content: res.reasoning_summary.clone(),
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: "AUTO-VERIFY CHECK: You edited workspace file(s) and have not verified them yet. Run the relevant build/test/typecheck via `terminal_exec` and/or call `verify_ui` now before delivering your final answer.".into(),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+                let _ = self.emit_event(
+                    &run_id,
+                    "step_completed",
+                    Some(&bot_name),
+                    None,
+                    &format!("Step {} completed", step + 1),
+                    None,
+                    json!({
+                        "step": step + 1,
+                        "step_index": step,
+                        "model": step_model_id,
+                        "reasoning_effort": step_reasoning_effort,
+                        "adaptive_mode": adaptive_mode,
+                        "tokens_per_sec": step_tps,
+                        "ttft_ms": step_ttft_ms,
+                        "thinking_ms": step_thinking_ms,
+                        "llm_ms": step_llm_ms,
+                        "tool_ms": 0,
+                        "total_ms": step_llm_ms,
+                        "usage": res.usage,
+                    }),
+                );
+                final_text = res.content;
+                break;
+            }
+
+            msgs.push(ChatMessagePayload {
+                role: "assistant".into(),
+                content: res.content.clone(),
+                reasoning_content: res.reasoning_summary.clone(),
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: Some(res.tool_calls.clone()),
+            });
+
+            let ws_path = if let Some(ws) = req.workspace_root.as_deref().filter(|s| !s.trim().is_empty()) {
+                PathBuf::from(ws)
+            } else {
+                let scratch_ws = std::env::temp_dir().join("geminibots-scratch");
+                let _ = std::fs::create_dir_all(&scratch_ws);
+                scratch_ws
+            };
+            let mut canceled_mid_turn = false;
+            let step_tool_start = std::time::Instant::now();
+            for tc in res.tool_calls {
+                executed_tool_count += 1;
+                if matches!(
+                    tc.name.as_str(),
+                    "read_file_range"
+                        | "read_file"
+                        | "code_outline"
+                        | "apply_patch"
+                        | "write_file"
+                        | "edit_file_block"
+                        | "edit_file_lines"
+                        | "workspace_diagnostics"
+                ) {
+                    if let Ok(av) = serde_json::from_str::<Value>(&tc.arguments_json) {
+                        if let Some(p) = av
+                            .get("path")
+                            .or_else(|| av.get("file_path"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let norm = p
+                                .trim()
+                                .replace('\\', "/")
+                                .trim_start_matches("./")
+                                .to_ascii_lowercase();
+                            if !norm.is_empty() {
+                                inspected_paths.insert(norm);
+                            }
+                        }
+                    }
+                }
+                if tc.name == "update_plan" {
+                    called_update_plan = true;
+                } else if !matches!(
+                    tc.name.as_str(),
+                    "folder_tree"
+                        | "glob_files"
+                        | "grep_text"
+                        | "read_file_range"
+                        | "read_file"
+                        | "git_inspect"
+                        | "search_skills"
+                        | "load_skill"
+                        | "memory_read"
+                        | "mcp_list_tools"
+                ) {
+                    executed_action_or_write = true;
+                }
+                if tc.name == "computer_use" {
+                    computer_plan_transitioned = true;
+                }
+                let sig = format!("{}:{}", tc.name, tc.arguments_json);
+                let count = seen_calls.entry(sig).or_insert(0);
+                *count += 1;
+                if *count >= 3 {
+                    msgs.push(ChatMessagePayload {
+                        role: "tool".into(),
+                        content: "Circuit breaker: identical tool call repeated 3 times, choose a different action.".into(),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: Some(tc.id),
+                        tool_calls: None,
+                    });
+                    continue;
+                }
+
+                let _ = self.emit_event(
+                    &run_id,
+                    "tool_started",
+                    Some(&bot_name),
+                    None,
+                    &format!("{bot_name}: running {}...", tc.name),
+                    None,
+                    json!({ "tool": tc.name }),
+                );
+
+                let (live_mode, live_perm) = self.get_live_policy(
+                    &run_id,
+                    &effective_exec_mode,
+                    &effective_perm_profile,
+                );
+                let args_val: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                match self
+                    .execute_tool_call_gated(
+                        &run_id,
+                        &bot_name,
+                        &req.user_prompt,
+                        &ws_path,
+                        &live_mode,
+                        &live_perm,
+                        &req.scope_nonce,
+                        &tc.name,
+                        &args_val,
+                        cancel_rx.clone(),
+                    )
+                    .await
+                {
+                    Ok((_out, Some(appr))) => {
+                        let (w_tx, w_rx) = oneshot::channel::<bool>();
+                        {
+                            self.approval_waiters.lock().unwrap().insert(
+                                appr.id.clone(),
+                                ApprovalWaiter {
+                                    run_id: run_id.clone(),
+                                    tool_call_id: appr.tool_call_id.clone(),
+                                    tx: w_tx,
+                                },
+                            );
+                        }
+                        let mut rx_cancel = cancel_rx.clone();
+                        let approved_opt = tokio::select! {
+                            res_w = w_rx => res_w.ok(),
+                            _ = async {
+                                while !*rx_cancel.borrow() {
+                                    if rx_cancel.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => None,
+                        };
+                        self.approval_waiters.lock().unwrap().remove(&appr.id);
+
+                        match approved_opt {
+                            Some(true) => {
+                                {
+                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                    conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id])?;
+                                }
+                                let (exec_tc_id, exec_args_json): (String, String) = {
+                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                    conn.query_row(
+                                        "SELECT id, args_json FROM tool_calls WHERE id = ?1",
+                                        params![appr.tool_call_id],
+                                        |r| Ok((r.get(0)?, r.get(1)?)),
+                                    )?
+                                };
+                                let parsed_exec_args: Value = serde_json::from_str(&exec_args_json).unwrap_or(json!({}));
+                                match self
+                                    .run_approved_tool_call_inner(
+                                        &run_id,
+                                        &exec_tc_id,
+                                        &bot_name,
+                                        &ws_path,
+                                        &tc.name,
+                                        &parsed_exec_args,
+                                        None,
+                                        cancel_rx.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(tool_out) => {
+                                        msgs.push(ChatMessagePayload {
+                                            role: "tool".into(),
+                                            content: tool_out,
+                                            reasoning_content: None,
+                                            content_parts: None,
+                                            tool_call_id: Some(tc.id),
+                                            tool_calls: None,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        msgs.push(ChatMessagePayload {
+                                            role: "tool".into(),
+                                            content: format!("Approved execution error: {err}"),
+                                            reasoning_content: None,
+                                            content_parts: None,
+                                            tool_call_id: Some(tc.id),
+                                            tool_calls: None,
+                                        });
+                                    }
+                                }
+                            }
+                            Some(false) => {
+                                {
+                                    let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                                    conn.execute("UPDATE runs SET status = 'running' WHERE id = ?1", params![run_id])?;
+                                }
+                                msgs.push(ChatMessagePayload {
+                                    role: "tool".into(),
+                                    content: "User rejected this action. Do not retry without explicit approval.".into(),
+                                    reasoning_content: None,
+                                    content_parts: None,
+                                    tool_call_id: Some(tc.id),
+                                    tool_calls: None,
+                                });
+                            }
+                            None => {
+                                pending_approval = Some(appr);
+                                canceled_mid_turn = true;
+                                break;
+                            }
+                        }
+                    }
+                    Ok((out, None)) => {
+                        msgs.push(ChatMessagePayload {
+                            role: "tool".into(),
+                            content: out,
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: Some(tc.id),
+                            tool_calls: None,
+                        });
+                    }
+                    Err(err) => {
+                        msgs.push(ChatMessagePayload {
+                            role: "tool".into(),
+                            content: format!("Error: {err}"),
+                            reasoning_content: None,
+                            content_parts: None,
+                            tool_call_id: Some(tc.id),
+                            tool_calls: None,
+                        });
+                    }
+                }
+            }
+            let step_tool_ms = step_tool_start.elapsed().as_millis() as u64;
+            total_tool_ms = total_tool_ms.saturating_add(step_tool_ms);
+            let _ = self.emit_event(
+                &run_id,
+                "step_completed",
+                Some(&bot_name),
+                None,
+                &format!("Step {} completed", step + 1),
+                None,
+                json!({
+                    "step": step + 1,
+                    "step_index": step,
+                    "model": step_model_id,
+                    "reasoning_effort": step_reasoning_effort,
+                    "adaptive_mode": adaptive_mode,
+                    "tokens_per_sec": step_tps,
+                    "ttft_ms": step_ttft_ms,
+                    "thinking_ms": step_thinking_ms,
+                    "llm_ms": step_llm_ms,
+                    "tool_ms": step_tool_ms,
+                    "total_ms": step_llm_ms.saturating_add(step_tool_ms),
+                    "usage": res.usage,
+                }),
+            );
+            if canceled_mid_turn {
+                break;
+            }
+        }
+
+        // Guaranteed non-empty final synthesis if loop reached max_steps immediately after tool calls
+        if pending_approval.is_none()
+            && !*cancel_rx.borrow()
+            && final_text.trim().is_empty()
+            && (executed_tool_count > 0 || agg_completion_tokens > 0)
+        {
+            let syn_effort = if adaptive_mode {
+                "medium".to_string()
+            } else {
+                requested_reasoning_effort.clone()
+            };
+            last_step_effort = syn_effort.clone();
+            msgs.push(ChatMessagePayload {
+                role: "user".into(),
+                content: "You have completed the tool calls. Provide a clear, verified summary of everything done, files modified/verified, search citations, or desktop actions completed.".into(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            });
+            let run_id_syn = run_id.clone();
+            let bot_syn = bot_name.clone();
+            let syn_tokens = resolve_studio_model_route(&req.model_id).max_output_tokens.max(8_192);
+            let mut syn_need_divider = !final_reasoning_acc.is_empty();
+            let syn_start = std::time::Instant::now();
+            if let Ok(syn) = chat_completion_stream_with_reasoning(
+                &self.db,
+                &req.provider_id,
+                &req.model_id,
+                &msgs,
+                &[],
+                syn_tokens,
+                req.temperature,
+                Some(syn_effort.as_str()),
+                |delta| match delta {
+                    StreamDelta::Content(tok) => {
+                        let _ = self.emit_event(&run_id_syn, "token_delta", Some(&bot_syn), None, "Response stream", None, json!({ "delta": tok }));
+                    }
+                    StreamDelta::Reasoning(rtok) => {
+                        let out_tok = if syn_need_divider {
+                            syn_need_divider = false;
+                            format!("\n\n{rtok}")
+                        } else {
+                            rtok
+                        };
+                        let _ = self.emit_event(&run_id_syn, "reasoning_delta", Some(&bot_syn), None, "Reasoning stream", None, json!({ "delta": out_tok }));
+                    }
+                },
+            )
+            .await
+            {
+                if !syn.content.trim().is_empty() {
+                    final_text = syn.content;
+                }
+                if let Some(rs) = syn
+                    .reasoning_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !final_reasoning_acc.is_empty() && !final_reasoning_acc.ends_with("\n\n") {
+                        final_reasoning_acc.push_str("\n\n");
+                    }
+                    final_reasoning_acc.push_str(rs);
+                }
+                let syn_ms = syn_start.elapsed().as_millis().max(1) as u64;
+                total_llm_ms = total_llm_ms.saturating_add(syn_ms);
+                if let Some(ref u) = syn.usage {
+                    agg_prompt_tokens = agg_prompt_tokens.saturating_add(u.prompt_tokens);
+                    agg_completion_tokens = agg_completion_tokens.saturating_add(u.completion_tokens);
+                    agg_total_tokens = agg_total_tokens.saturating_add(if u.total_tokens > 0 {
+                        u.total_tokens
+                    } else {
+                        u.prompt_tokens.saturating_add(u.completion_tokens)
+                    });
+                    agg_cost_usd += u.cost_usd.unwrap_or(0.0);
+                    final_usage = syn.usage;
+                }
+            }
+            if !final_reasoning_acc.trim().is_empty() {
+                final_reasoning = Some(final_reasoning_acc.clone());
+            }
+            if final_text.trim().is_empty() {
+                if let Some(ref rs) = final_reasoning {
+                    final_text = rs.trim().to_string();
+                } else {
+                    final_text = format!(
+                        "Completed {} tool operation(s). Check the live step timeline and artifacts above for exact details.",
+                        executed_tool_count
+                    );
+                }
+            }
+        }
+        if final_reasoning.is_none() && !final_reasoning_acc.trim().is_empty() {
+            final_reasoning = Some(final_reasoning_acc);
+        }
+
+        if pending_approval.is_none() && !*cancel_rx.borrow() && auto_verify_active {
+            let (has_edits, did_verify_ui, did_any_verify) = self
+                .run_telemetry
+                .lock()
+                .ok()
+                .and_then(|m| {
+                    m.get(&run_id).map(|t| {
+                        (
+                            !t.changed_files.is_empty(),
+                            t.saw_verify_ui_after_edit,
+                            t.saw_post_edit_verify,
+                        )
+                    })
+                })
+                .unwrap_or((false, false, false));
+            let (end_mode, end_perm) =
+                self.get_live_policy(&run_id, &effective_exec_mode, &effective_perm_profile);
+            if has_edits
+                && !did_verify_ui
+                && !matches!(end_mode, ExecutionMode::PlanOnly)
+                && !matches!(end_perm, PermissionProfile::AskEveryTime)
+                && self.browser_cdp.session.lock().await.is_some()
+            {
+                if let Ok(mut verify) = browser_cdp::run_verify_ui(
+                    &self.db,
+                    &self.browser_cdp,
+                    None,
+                    normalized_browser_profile_id.as_deref(),
+                    false,
+                )
+                .await
+                {
+                    let mut frame_art: Option<String> = None;
+                    if let Some(ref data_url) = verify.screenshot_data_url {
+                        let raw_b64 = data_url
+                            .split_once(";base64,")
+                            .map(|(_, b)| b)
+                            .unwrap_or(data_url.as_str());
+                        use base64::Engine as _;
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw_b64) {
+                            frame_art = self.record_action_frame(
+                                &run_id,
+                                &bot_name,
+                                Some(&verify.url),
+                                "auto_verify:screenshot",
+                                None,
+                                None,
+                                &bytes,
+                            );
+                        }
+                    }
+                    verify.screenshot_data_url = None;
+                    let mut out_val = serde_json::to_value(&verify).unwrap_or(json!({}));
+                    if let Some(obj) = out_val.as_object_mut() {
+                        obj.insert("artifact_id".into(), json!(frame_art));
+                        obj.insert("auto_verify".into(), json!(true));
+                    }
+                    let _ = self.emit_event(
+                        &run_id,
+                        "browser_verify_result",
+                        Some(&bot_name),
+                        None,
+                        &format!(
+                            "Auto-Verify {}: ok={}, console_errs={}, net_errs={}",
+                            verify.url,
+                            verify.ok,
+                            verify.console_errors.len(),
+                            verify.network_failures.len()
+                        ),
+                        frame_art.as_deref(),
+                        out_val,
+                    );
+                }
+            } else if has_edits {
+                let _ = self.emit_event(
+                    &run_id,
+                    "auto_verify_check",
+                    Some(&bot_name),
+                    None,
+                    if did_any_verify {
+                        "Auto-Verify: post-edit check verified"
+                    } else {
+                        "Auto-Verify: post-edit check completed"
+                    },
+                    None,
+                    json!({ "auto_verify": true, "verified_by_tool": did_any_verify }),
+                );
+            }
+        }
+
+        let telemetry_final = self.run_telemetry.lock().unwrap().remove(&run_id).unwrap_or_default();
+        if computer_active || telemetry_final.saw_computer_use {
+            let st_idle = self.desktop.set_phase("idle", "none", "Idle", Some(&bot_name));
+            let _ = self.emit_event(
+                &run_id,
+                "computer_updated",
+                Some(&bot_name),
+                None,
+                "Bot desktop session idle",
+                None,
+                json!({
+                    "mode": st_idle.mode,
+                    "active": st_idle.active,
+                    "phase": st_idle.phase,
+                    "glow_mode": st_idle.glow_mode,
+                    "desktop_name": st_idle.desktop_name,
+                    "visible_in_ui": st_idle.visible_in_ui,
+                    "cursor_x": st_idle.cursor_x,
+                    "cursor_y": st_idle.cursor_y,
+                    "screen_cursor_x": st_idle.screen_cursor_x,
+                    "screen_cursor_y": st_idle.screen_cursor_y,
+                    "cursor_action": st_idle.cursor_action,
+                    "action_badge": st_idle.action_badge,
+                    "active_bot_name": st_idle.active_bot_name,
+                    "mon_x": st_idle.mon_x,
+                    "mon_y": st_idle.mon_y,
+                    "mon_width": st_idle.mon_width,
+                    "mon_height": st_idle.mon_height,
+                    "mon_scale": st_idle.mon_scale,
+                }),
+            );
+        }
+
+        self.live_policies.lock().unwrap().remove(&run_id);
+        self.cancel_flags.lock().unwrap().remove(&run_id);
+        let end = Utc::now().to_rfc3339();
+        let citations_val = if telemetry_final.citations.is_empty() {
+            None
+        } else {
+            Some(Value::Array(telemetry_final.citations.clone()))
+        };
+        let worker_reports_val = if telemetry_final.worker_reports.is_empty() {
+            None
+        } else {
+            Some(Value::Array(telemetry_final.worker_reports.clone()))
+        };
+
+        let mut was_canceled = *cancel_rx.borrow();
+        if pending_approval.is_none() && !was_canceled {
+            if ws_path_opt.is_some() && !final_text.trim().is_empty() {
+                let missing_paths = verify_response_file_references(ws_path_opt, &final_text);
+                if !missing_paths.is_empty() {
+                    let _ = self.emit_event(
+                        &run_id,
+                        "hallucination_check",
+                        Some(&bot_name),
+                        None,
+                        &format!("Unverified file path reference(s): {}", missing_paths.join(", ")),
+                        None,
+                        json!({ "missing_paths": missing_paths }),
+                    );
+                }
+            }
+            let updated_rows = {
+                let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                let changed = conn.execute(
+                    "UPDATE runs SET status='completed', partial_response=?2, ended_at=?3 WHERE id=?1 AND status != 'canceled'",
+                    params![run_id, final_text, end],
+                )?;
+                if changed > 0 {
+                    conn.execute(
+                        "INSERT INTO messages(id, conversation_id, role, content, reasoning_summary, usage_json, bot_id, bot_name, worker_reports_json, citations_json, created_at) VALUES (?1,?2,'assistant',?3,?4,?5,?6,?7,?8,?9,?10)",
+                        params![
+                            format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                            req.conversation_id,
+                            final_text,
+                            final_reasoning,
+                            final_usage.as_ref().and_then(|u| serde_json::to_string(u).ok()),
+                            resolved_bot_id,
+                            bot_name,
+                            worker_reports_val.as_ref().and_then(|v| serde_json::to_string(v).ok()),
+                            citations_val.as_ref().and_then(|v| serde_json::to_string(v).ok()),
+                            end
+                        ],
+                    )?;
+                }
+                changed
+            };
+            if updated_rows == 0 {
+                was_canceled = true;
+            } else {
+                if council_active && !final_text.trim().is_empty() {
+                    let _ = self.emit_event(
+                        &run_id,
+                        "council_verdict",
+                        Some(&bot_name),
+                        None,
+                        "Council Round 3 consensus verdict ready",
+                        None,
+                        json!({
+                            "verdict": final_text,
+                            "content": final_text,
+                            "bot_id": resolved_bot_id,
+                            "bot_name": bot_name,
+                        }),
+                    );
+                }
+                let run_total_ms = run_started_instant.elapsed().as_millis().max(1) as u64;
+                let run_tps = if total_llm_ms > 0 && agg_completion_tokens > 0 {
+                    (agg_completion_tokens as f64) / (total_llm_ms as f64 / 1000.0)
+                } else {
+                    0.0
+                };
+                let eff_usage_val = if agg_total_tokens > 0 || agg_prompt_tokens > 0 || agg_completion_tokens > 0 {
+                    json!({
+                        "prompt_tokens": agg_prompt_tokens,
+                        "completion_tokens": agg_completion_tokens,
+                        "total_tokens": agg_total_tokens,
+                        "cost_usd": agg_cost_usd,
+                    })
+                } else {
+                    serde_json::to_value(&final_usage).unwrap_or(json!(null))
+                };
+                let _ = crate::analytics::record_run_metric(
+                    &self.db,
+                    &crate::analytics::RunMetricInput {
+                        run_id: run_id.clone(),
+                        conversation_id: Some(req.conversation_id.clone()),
+                        workspace_root: original_workspace_root.clone(),
+                        provider_id: req.provider_id.clone(),
+                        model_id: req.model_id.clone(),
+                        reasoning_effort: requested_reasoning_effort.clone(),
+                        status: "completed".to_string(),
+                        prompt_tokens: agg_prompt_tokens,
+                        completion_tokens: agg_completion_tokens,
+                        total_tokens: agg_total_tokens,
+                        cost_usd: agg_cost_usd,
+                        tokens_per_sec: run_tps,
+                        ttft_ms: first_ttft_ms.unwrap_or(0),
+                        thinking_ms: total_thinking_ms,
+                        llm_ms: total_llm_ms,
+                        tool_ms: total_tool_ms,
+                        total_ms: run_total_ms,
+                        error_message: None,
+                    },
+                );
+                let _ = self.emit_event(
+                    &run_id,
+                    "run_completed",
+                    Some(&bot_name),
+                    None,
+                    "Task completed",
+                    None,
+                    json!({
+                        "content": final_text,
+                        "reasoning_summary": final_reasoning,
+                        "usage": eff_usage_val,
+                        "bot_id": resolved_bot_id,
+                        "bot_name": bot_name,
+                        "model_id": req.model_id,
+                        "model": req.model_id,
+                        "provider_id": req.provider_id,
+                        "reasoning_effort": last_step_effort,
+                        "configured_reasoning_effort": requested_reasoning_effort,
+                        "adaptive_mode": adaptive_mode,
+                        "tokens_per_sec": run_tps,
+                        "ttft_ms": first_ttft_ms.unwrap_or(0),
+                        "thinking_ms": total_thinking_ms,
+                        "llm_ms": total_llm_ms,
+                        "tool_ms": total_tool_ms,
+                        "total_ms": run_total_ms,
+                        "worker_reports": telemetry_final.worker_reports,
+                        "citations": telemetry_final.citations,
+                    }),
+                );
+            }
+        }
+
+        Ok(json!({
+            "run_id": run_id,
+            "status": if was_canceled { "canceled" } else if pending_approval.is_some() { "waiting_approval" } else { "completed" },
+            "content": final_text,
+            "reasoning_summary": final_reasoning,
+            "usage": final_usage,
+            "pending_approval": pending_approval,
+            "bot_id": resolved_bot_id,
+            "bot_name": bot_name,
+            "reasoning_effort": last_step_effort,
+            "adaptive_mode": adaptive_mode,
+            "worker_reports": telemetry_final.worker_reports,
+            "citations": telemetry_final.citations,
+        }))
+    }
+
+    pub async fn run_prompt(&self, req: StartRunRequest) -> Result<Value> {
+        let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+        self.run_prompt_with_id(run_id, req).await
+    }
+
+    pub async fn compare_models(&self, input: CompareRunsInput) -> std::result::Result<Value, (u16, String)> {
+        if input.prompt.trim().is_empty() {
+            return Err((400, "prompt cannot be empty".to_string()));
+        }
+        if input.candidate_a.provider_id.trim().is_empty()
+            || input.candidate_a.model_id.trim().is_empty()
+            || input.candidate_b.provider_id.trim().is_empty()
+            || input.candidate_b.model_id.trim().is_empty()
+        {
+            return Err((400, "candidate_a and candidate_b must specify provider_id and model_id".to_string()));
+        }
+        let norm_eff_a = input
+            .candidate_a
+            .reasoning_effort
+            .as_deref()
+            .and_then(crate::models::normalize_reasoning_effort)
+            .unwrap_or_default();
+        let norm_eff_b = input
+            .candidate_b
+            .reasoning_effort
+            .as_deref()
+            .and_then(crate::models::normalize_reasoning_effort)
+            .unwrap_or_default();
+        if input.candidate_a.provider_id.trim() == input.candidate_b.provider_id.trim()
+            && input.candidate_a.model_id.trim() == input.candidate_b.model_id.trim()
+            && norm_eff_a == norm_eff_b
+        {
+            return Err((
+                400,
+                "candidate_a and candidate_b must differ by provider, model, or reasoning_effort"
+                    .to_string(),
+            ));
+        }
+        let ws_canon: Option<PathBuf> = match input
+            .workspace_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let p = crate::security::dunce_canonicalize(Path::new(raw))
+                    .map_err(|_| (400, format!("Workspace root not found: {raw}")))?;
+                if !p.is_dir() {
+                    return Err((400, format!("Workspace root is not a directory: {raw}")));
+                }
+                Some(p)
+            }
+            None => None,
+        };
+
+        let arena_id = format!("arena_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let (res_a, res_b) = tokio::join!(
+            run_compare_candidate_isolated(
+                &self.db,
+                &arena_id,
+                "a",
+                ws_canon.as_deref(),
+                &input.prompt,
+                &input.candidate_a,
+                input.conversation_id.as_deref(),
+            ),
+            run_compare_candidate_isolated(
+                &self.db,
+                &arena_id,
+                "b",
+                ws_canon.as_deref(),
+                &input.prompt,
+                &input.candidate_b,
+                input.conversation_id.as_deref(),
+            )
+        );
+
+        let results = vec![res_a, res_b];
+        let results_json = serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string());
+        let ws_str = ws_canon.as_ref().map(|p| p.to_string_lossy().to_string());
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self
+                .db
+                .conn
+                .lock()
+                .map_err(|_| (500, "DB lock poison".to_string()))?;
+            conn.execute(
+                "INSERT INTO arena_sessions(id, conversation_id, workspace_root, prompt, status, results_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'completed', ?5, ?6)",
+                params![arena_id, input.conversation_id, ws_str, input.prompt, results_json, now],
+            )
+            .map_err(|e| (500, format!("Failed saving arena session: {e}")))?;
+        }
+
+        Ok(json!({
+            "ok": true,
+            "arena_id": arena_id,
+            "conversation_id": input.conversation_id,
+            "workspace_root": ws_str,
+            "results": results,
+        }))
+    }
+
+    pub fn apply_arena_winner(
+        &self,
+        arena_id: &str,
+        winner: &str,
+        conversation_id_override: Option<&str>,
+    ) -> std::result::Result<Value, (u16, String)> {
+        static ARENA_APPLY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _apply_guard = ARENA_APPLY_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .map_err(|_| (500, "Arena apply lock poison".to_string()))?;
+        let win_norm = winner.trim().to_ascii_lowercase();
+        if win_norm != "a" && win_norm != "b" {
+            return Err((400, format!("Invalid winner '{winner}': expected 'a' or 'b'")));
+        }
+
+        let (stored_conv_id, ws_opt, results_json): (Option<String>, Option<String>, String) = {
+            let conn = self
+                .db
+                .conn
+                .lock()
+                .map_err(|_| (500, "DB lock poison".to_string()))?;
+            conn.query_row(
+                "SELECT conversation_id, workspace_root, results_json FROM arena_sessions WHERE id = ?1 LIMIT 1",
+                params![arena_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| (500, e.to_string()))?
+            .ok_or_else(|| (404, format!("Arena session '{}' not found", arena_id)))?
+        };
+
+        let results: Vec<Value> = serde_json::from_str(&results_json).unwrap_or_default();
+        let winner_obj = results
+            .iter()
+            .find(|r| {
+                r.get("variant")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&win_norm))
+            })
+            .cloned()
+            .ok_or_else(|| (404, format!("Winner '{win_norm}' missing in arena '{arena_id}'")))?;
+
+        let mut applied_files = Vec::new();
+        let mut applied_records: Vec<(String, String, bool, String, String, bool)> = Vec::new();
+        if let Some(diffs) = winner_obj.get("diffs").and_then(|v| v.as_array()) {
+            if !diffs.is_empty() {
+                let ws_str = ws_opt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| (400, "Cannot apply diffs without workspace_root".to_string()))?;
+                let ws_root = crate::security::dunce_canonicalize(Path::new(ws_str))
+                    .map_err(|_| (400, format!("Workspace root not found: {ws_str}")))?;
+                let ws_canon_str = ws_root.to_string_lossy().to_string();
+                for d in diffs {
+                    let Some(rel_path) = d.get("path").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let abs = resolve_within_workspace(&ws_root, rel_path)
+                        .map_err(|e| (400, e.to_string()))?;
+                    let existed_before = abs.is_file();
+                    let before_content = if existed_before {
+                        std::fs::read_to_string(&abs).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let deleted = d.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if deleted {
+                        if abs.is_file() {
+                            let _ = std::fs::remove_file(&abs);
+                        }
+                        crate::checkpoints::record_runtime_write(&ws_root, &abs);
+                        applied_files.push(rel_path.to_string());
+                        applied_records.push((
+                            ws_canon_str.clone(),
+                            rel_path.replace('\\', "/"),
+                            existed_before,
+                            before_content,
+                            String::new(),
+                            true,
+                        ));
+                    } else if let Some(new_c) = d.get("new_content").and_then(|v| v.as_str()) {
+                        if let Some(parent) = abs.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| (500, e.to_string()))?;
+                        }
+                        let fname = abs.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                        let tmp = abs.with_file_name(format!(
+                            ".{fname}.{}.tmp.geminibots",
+                            uuid::Uuid::new_v4().simple()
+                        ));
+                        std::fs::write(&tmp, new_c.as_bytes())
+                            .map_err(|e| (500, e.to_string()))?;
+                        std::fs::rename(&tmp, &abs)
+                            .map_err(|e| (500, e.to_string()))?;
+                        crate::checkpoints::record_runtime_write(&ws_root, &abs);
+                        applied_files.push(rel_path.to_string());
+                        applied_records.push((
+                            ws_canon_str.clone(),
+                            rel_path.replace('\\', "/"),
+                            existed_before,
+                            before_content,
+                            new_c.to_string(),
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let winner_content = winner_obj
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let target_conv = conversation_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(stored_conv_id);
+        let now = Utc::now().to_rfc3339();
+        let mut arena_run_id: Option<String> = None;
+        {
+            let conn = self
+                .db
+                .conn
+                .lock()
+                .map_err(|_| (500, "DB lock poison".to_string()))?;
+            conn.execute(
+                "UPDATE arena_sessions SET winner = ?2, applied_at = ?3 WHERE id = ?1",
+                params![arena_id, win_norm, now],
+            )
+            .map_err(|e| (500, e.to_string()))?;
+
+            if let Some(ref cid) = target_conv {
+                if !winner_content.trim().is_empty() {
+                    let conv_exists: bool = conn
+                        .query_row(
+                            "SELECT 1 FROM conversations WHERE id = ?1 LIMIT 1",
+                            params![cid],
+                            |_| Ok(true),
+                        )
+                        .unwrap_or(false);
+                    if conv_exists {
+                        let _ = conn.execute(
+                            "INSERT INTO messages(id, conversation_id, role, content, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4)",
+                            params![
+                                format!("msg_{}", uuid::Uuid::new_v4().simple()),
+                                cid,
+                                winner_content,
+                                now
+                            ],
+                        );
+                    }
+                }
+            }
+
+            if !applied_records.is_empty() {
+                let rid = format!("run_{}", uuid::Uuid::new_v4().simple());
+                let conv_exists = target_conv.as_deref().is_some_and(|cid| {
+                    conn.query_row(
+                        "SELECT 1 FROM conversations WHERE id = ?1 LIMIT 1",
+                        params![cid],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false)
+                });
+                let run_conv_id = if conv_exists {
+                    target_conv.clone().unwrap()
+                } else {
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO conversations(id, title, bot_id, bot_version, workspace_root, provider_id, model_id, created_at, updated_at)
+                         VALUES ('conv_arena_apply', 'Compare Arena Apply', 'bot_koordinator', 1, ?1, 'mock_oai', 'mock-coder', ?2, ?2)",
+                        params![ws_opt, now],
+                    );
+                    "conv_arena_apply".to_string()
+                };
+                let prov_id = winner_obj
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mock_oai");
+                let mod_id = winner_obj
+                    .get("model_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mock-coder");
+                let _ = conn.execute(
+                    "INSERT INTO runs(id, conversation_id, workspace_root, bot_id, bot_version, execution_mode, permission_profile, provider_id, model_id, goal, success_criteria, max_steps, status, started_at, ended_at)
+                     VALUES (?1, ?2, ?3, 'bot_koordinator', 1, 'execute', 'full_access', ?4, ?5, 'Apply Compare Arena winner', 'Applied', 1, 'completed', ?6, ?6)",
+                    params![rid, run_conv_id, ws_opt, prov_id, mod_id, now],
+                );
+                for (ws_canon_str, rel_path, existed_before, before_c, new_c, deleted) in &applied_records {
+                    let pre_art_id = format!("art_{}", uuid::Uuid::new_v4().simple());
+                    let pre_payload = json!({
+                        "workspace_root": ws_canon_str,
+                        "relative_path": rel_path,
+                        "existed": existed_before,
+                        "content": before_c,
+                    })
+                    .to_string();
+                    let _ = conn.execute(
+                        "INSERT INTO artifacts(id, run_id, kind, title, file_path, content_text, created_at)
+                         VALUES (?1, ?2, 'pre_edit_snapshot', ?3, ?4, ?5, ?6)",
+                        params![
+                            pre_art_id,
+                            rid,
+                            format!("Pre-edit snapshot: {rel_path}"),
+                            rel_path,
+                            pre_payload,
+                            now
+                        ],
+                    );
+                    let tc_id = format!("tc_{}", uuid::Uuid::new_v4().simple());
+                    let tool_name = if *deleted { "delete_file" } else { "apply_patch" };
+                    let args_str = json!({
+                        "path": rel_path,
+                        "new_content": new_c,
+                    })
+                    .to_string();
+                    let _ = conn.execute(
+                        "INSERT INTO tool_calls(id, run_id, agent_id, tool_name, args_json, side_effect_state, artifact_id, created_at, updated_at)
+                         VALUES (?1, ?2, 'CompareArena', ?3, ?4, 'applied', ?5, ?6, ?6)",
+                        params![tc_id, rid, tool_name, args_str, pre_art_id, now],
+                    );
+                    let post_art_id = format!("art_{}", uuid::Uuid::new_v4().simple());
+                    let post_payload = json!({
+                        "workspace_root": ws_canon_str,
+                        "relative_path": rel_path,
+                        "tool_call_id": tc_id,
+                        "content": new_c,
+                    })
+                    .to_string();
+                    let _ = conn.execute(
+                        "INSERT INTO artifacts(id, run_id, kind, title, file_path, content_text, created_at)
+                         VALUES (?1, ?2, 'post_edit_snapshot', ?3, ?4, ?5, ?6)",
+                        params![
+                            post_art_id,
+                            rid,
+                            format!("Post-edit snapshot: {rel_path}"),
+                            rel_path,
+                            post_payload,
+                            now
+                        ],
+                    );
+                }
+                arena_run_id = Some(rid);
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "arena_id": arena_id,
+            "winner": win_norm,
+            "run_id": arena_run_id,
+            "applied_files": applied_files,
+            "diffs": winner_obj.get("diffs").cloned().unwrap_or_else(|| json!([])),
+            "message": winner_content,
+            "conversation_id": target_conv,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompareCandidateInput {
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompareRunsInput {
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub workspace_root: Option<String>,
+    pub prompt: String,
+    pub candidate_a: CompareCandidateInput,
+    pub candidate_b: CompareCandidateInput,
+}
+
+fn copy_workspace_for_arena(src: &Path, dst: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut baseline = BTreeMap::new();
+    let _ = std::fs::create_dir_all(dst);
+    let walker = walkdir::WalkDir::new(src)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !matches!(
+                    name.as_ref(),
+                    ".git" | "node_modules" | "target" | "dist" | "build" | ".geminibots" | ".gemini-bots"
+                );
+            }
+            true
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > 5 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(src) else {
+            continue;
+        };
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+        if rel_norm.is_empty() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(entry.path()) {
+            let dest_path = dst.join(rel);
+            if let Some(parent) = dest_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&dest_path, &bytes).is_ok() {
+                baseline.insert(rel_norm, bytes);
+            }
+        }
+        if baseline.len() >= 2000 {
+            break;
+        }
+    }
+    baseline
+}
+
+fn collect_arena_diffs(iso_dir: &Path, baseline: &BTreeMap<String, Vec<u8>>) -> Vec<Value> {
+    let mut current: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let walker = walkdir::WalkDir::new(iso_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !matches!(name.as_ref(), ".git" | "node_modules" | "target");
+            }
+            true
+        });
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(iso_dir) else {
+            continue;
+        };
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+        if let Ok(bytes) = std::fs::read(entry.path()) {
+            current.insert(rel_norm, bytes);
+        }
+    }
+
+    let mut diffs = Vec::new();
+    let mut all_keys = std::collections::BTreeSet::new();
+    for k in baseline.keys() {
+        all_keys.insert(k.clone());
+    }
+    for k in current.keys() {
+        all_keys.insert(k.clone());
+    }
+    for key in all_keys {
+        match (baseline.get(&key), current.get(&key)) {
+            (Some(old_b), Some(new_b)) if old_b != new_b => {
+                let old_s = String::from_utf8_lossy(old_b).to_string();
+                let new_s = String::from_utf8_lossy(new_b).to_string();
+                let unified = similar::TextDiff::from_lines(&old_s, &new_s)
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{key}"), &format!("b/{key}"))
+                    .to_string();
+                diffs.push(json!({
+                    "path": key,
+                    "status": "modified",
+                    "deleted": false,
+                    "new_content": new_s,
+                    "diff": unified,
+                }));
+            }
+            (None, Some(new_b)) => {
+                let new_s = String::from_utf8_lossy(new_b).to_string();
+                let unified = similar::TextDiff::from_lines("", new_s.as_str())
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{key}"), &format!("b/{key}"))
+                    .to_string();
+                diffs.push(json!({
+                    "path": key,
+                    "status": "added",
+                    "deleted": false,
+                    "new_content": new_s,
+                    "diff": unified,
+                }));
+            }
+            (Some(old_b), None) => {
+                let old_s = String::from_utf8_lossy(old_b).to_string();
+                let unified = similar::TextDiff::from_lines(old_s.as_str(), "")
+                    .unified_diff()
+                    .context_radius(3)
+                    .header(&format!("a/{key}"), &format!("b/{key}"))
+                    .to_string();
+                diffs.push(json!({
+                    "path": key,
+                    "status": "deleted",
+                    "deleted": true,
+                    "new_content": Value::Null,
+                    "diff": unified,
+                }));
+            }
+            _ => {}
+        }
+    }
+    diffs
+}
+
+async fn run_compare_candidate_isolated(
+    db: &Database,
+    arena_id: &str,
+    variant: &'static str,
+    ws_orig: Option<&Path>,
+    prompt: &str,
+    cand: &CompareCandidateInput,
+    conv_id: Option<&str>,
+) -> Value {
+    let total_start = std::time::Instant::now();
+    let iso_dir = std::env::temp_dir()
+        .join("geminibots-arena")
+        .join(arena_id)
+        .join(variant);
+    let _ = std::fs::remove_dir_all(&iso_dir);
+    let baseline = match ws_orig {
+        Some(ws) => copy_workspace_for_arena(ws, &iso_dir),
+        None => {
+            let _ = std::fs::create_dir_all(&iso_dir);
+            BTreeMap::new()
+        }
+    };
+
+    let req_effort = cand
+        .reasoning_effort
+        .as_deref()
+        .and_then(crate::models::normalize_reasoning_effort)
+        .unwrap_or_else(|| "adaptive".to_string());
+    let adaptive = req_effort == "adaptive";
+
+    let tools: Vec<ToolDefinition> = if ws_orig.is_some() {
+        RunManager::coding_tool_definitions_full(true)
+            .into_iter()
+            .filter(|t| {
+                matches!(
+                    t.name.as_str(),
+                    "folder_tree"
+                        | "glob_files"
+                        | "grep_text"
+                        | "read_file_range"
+                        | "read_file"
+                        | "apply_patch"
+                        | "write_file"
+                        | "edit_file_block"
+                        | "edit_file_lines"
+                        | "delete_file"
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut msgs = vec![
+        ChatMessagePayload {
+            role: "system".into(),
+            content: "You are a concise coding assistant operating inside an isolated workspace sandbox. Use workspace tools when edits are requested and deliver a clear final answer.".into(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+        ChatMessagePayload {
+            role: "user".into(),
+            content: prompt.to_string(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+    ];
+
+    let mut content_out = String::new();
+    let mut err_out: Option<String> = None;
+    let mut prompt_tokens = 0u64;
+    let mut completion_tokens = 0u64;
+    let mut total_tokens = 0u64;
+    let mut cost_usd = 0.0f64;
+    let mut thinking_ms = 0u64;
+    let mut llm_ms = 0u64;
+    let mut executed_tools = 0usize;
+
+    for _step in 0..6 {
+        let step_effort = if adaptive {
+            if executed_tools > 0 || tools.is_empty() {
+                "medium"
+            } else {
+                "low"
+            }
+        } else {
+            req_effort.as_str()
+        };
+        let step_start = std::time::Instant::now();
+        let first_tok: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let first_cnt: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let r_seen: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        let ft = Arc::clone(&first_tok);
+        let fc = Arc::clone(&first_cnt);
+        let rs = Arc::clone(&r_seen);
+
+        let comp = chat_completion_stream_with_reasoning(
+            db,
+            &cand.provider_id,
+            &cand.model_id,
+            &msgs,
+            &tools,
+            8192,
+            Some(0.2),
+            Some(step_effort),
+            |delta| {
+                let elapsed = step_start.elapsed().as_millis() as u64;
+                if let Ok(mut g) = ft.lock() {
+                    if g.is_none() {
+                        *g = Some(elapsed);
+                    }
+                }
+                match delta {
+                    StreamDelta::Content(_) => {
+                        if let Ok(mut cg) = fc.lock() {
+                            if cg.is_none() {
+                                *cg = Some(elapsed);
+                            }
+                        }
+                    }
+                    StreamDelta::Reasoning(_) => {
+                        if let Ok(mut rg) = rs.lock() {
+                            *rg = true;
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+
+        let step_elapsed = step_start.elapsed().as_millis().max(1) as u64;
+        llm_ms = llm_ms.saturating_add(step_elapsed);
+        if r_seen.lock().ok().is_some_and(|g| *g) {
+            thinking_ms += first_cnt.lock().ok().and_then(|g| *g).unwrap_or(step_elapsed);
+        }
+
+        match comp {
+            Ok(res) => {
+                if let Some(ref u) = res.usage {
+                    prompt_tokens += u.prompt_tokens;
+                    completion_tokens += u.completion_tokens;
+                    total_tokens += if u.total_tokens > 0 {
+                        u.total_tokens
+                    } else {
+                        u.prompt_tokens + u.completion_tokens
+                    };
+                    cost_usd += u.cost_usd.unwrap_or(0.0);
+                }
+                if res.tool_calls.is_empty() {
+                    content_out = res.content;
+                    break;
+                }
+                msgs.push(ChatMessagePayload {
+                    role: "assistant".into(),
+                    content: res.content.clone(),
+                    reasoning_content: res.reasoning_summary.clone(),
+                    content_parts: None,
+                    tool_call_id: None,
+                    tool_calls: Some(res.tool_calls.clone()),
+                });
+                for tc in res.tool_calls {
+                    executed_tools += 1;
+                    let args: Value = serde_json::from_str(&tc.arguments_json).unwrap_or(json!({}));
+                    let tool_res = match tc.name.as_str() {
+                        "folder_tree" => {
+                            let d = args.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                            crate::tools::build_folder_tree(&iso_dir, d, 200)
+                                .and_then(|t| Ok(serde_json::to_string(&t)?))
+                        }
+                        "glob_files" => {
+                            let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("**/*");
+                            crate::tools::glob_files(&iso_dir, pat, 100).map(|v| serde_json::to_string(&v).unwrap_or_default())
+                        }
+                        "grep_text" => {
+                            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                            crate::tools::grep_text(&iso_dir, q, 40).map(|v| serde_json::to_string(&v).unwrap_or_default())
+                        }
+                        "read_file_range" | "read_file" => {
+                            let path = args
+                                .get("path")
+                                .or_else(|| args.get("file_path"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                            let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1000) as usize;
+                            crate::tools::read_file_range(&iso_dir, path, s, e)
+                                .map(|(txt, total, more)| json!({ "text": txt, "total_lines": total, "has_more": more }).to_string())
+                        }
+                        "apply_patch" | "write_file" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(new_c) = args
+                                .get("new_content")
+                                .or_else(|| args.get("content"))
+                                .and_then(|v| v.as_str())
+                            {
+                                crate::tools::prepare_patch(&iso_dir, path, new_c)
+                                    .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), new_c))
+                            } else {
+                                let tgt = args
+                                    .get("target")
+                                    .or_else(|| args.get("search"))
+                                    .or_else(|| args.get("old_block"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let repl = args
+                                    .get("replacement")
+                                    .or_else(|| args.get("replace"))
+                                    .or_else(|| args.get("new_block"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                crate::tools::prepare_block_edit(&iso_dir, path, tgt, repl)
+                                    .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), &p.proposed_content))
+                            }
+                        }
+                        "edit_file_block" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let tgt = args
+                                .get("target")
+                                .or_else(|| args.get("old_block"))
+                                .or_else(|| args.get("search"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let repl = args
+                                .get("replacement")
+                                .or_else(|| args.get("new_block"))
+                                .or_else(|| args.get("replace"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            crate::tools::prepare_block_edit(&iso_dir, path, tgt, repl)
+                                .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), &p.proposed_content))
+                        }
+                        "edit_file_lines" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let s = args.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                            let e = args.get("end_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                            let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                            crate::tools::prepare_line_range_edit(&iso_dir, path, s, e, repl)
+                                .and_then(|p| crate::tools::apply_patch(&iso_dir, path, p.base_sha256.as_deref(), &p.proposed_content))
+                        }
+                        "delete_file" => {
+                            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            crate::tools::delete_workspace_file(&iso_dir, path)
+                        }
+                        other => Err(anyhow!("Tool '{other}' unavailable in compare sandbox")),
+                    };
+                    msgs.push(ChatMessagePayload {
+                        role: "tool".into(),
+                        content: tool_res.unwrap_or_else(|e| format!("Error: {e}")),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: Some(tc.id),
+                        tool_calls: None,
+                    });
+                }
+            }
+            Err(e) => {
+                err_out = Some(e.to_string());
+                break;
+            }
+        }
+    }
+
+    let diffs = collect_arena_diffs(&iso_dir, &baseline);
+    let _ = std::fs::remove_dir_all(&iso_dir);
+
+    let total_ms = total_start.elapsed().as_millis().max(1) as u64;
+    let tps = if llm_ms > 0 && completion_tokens > 0 {
+        (completion_tokens as f64) / (llm_ms as f64 / 1000.0)
+    } else {
+        0.0
+    };
+
+    let status = if err_out.is_some() { "failed" } else { "completed" };
+    let _ = crate::analytics::record_run_metric(
+        db,
+        &crate::analytics::RunMetricInput {
+            run_id: format!("{arena_id}_{variant}"),
+            conversation_id: conv_id.map(String::from),
+            workspace_root: ws_orig.map(|p| p.to_string_lossy().to_string()),
+            provider_id: cand.provider_id.clone(),
+            model_id: cand.model_id.clone(),
+            reasoning_effort: req_effort.clone(),
+            status: status.to_string(),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cost_usd,
+            tokens_per_sec: tps,
+            ttft_ms: 0,
+            thinking_ms,
+            llm_ms,
+            tool_ms: total_ms.saturating_sub(llm_ms),
+            total_ms,
+            error_message: err_out.clone(),
+        },
+    );
+
+    json!({
+        "variant": variant,
+        "provider_id": cand.provider_id,
+        "model_id": cand.model_id,
+        "reasoning_effort": req_effort,
+        "status": status,
+        "content": content_out,
+        "error": err_out,
+        "diffs": diffs,
+        "tokens_per_sec": tps,
+        "thinking_ms": thinking_ms,
+        "llm_ms": llm_ms,
+        "total_ms": total_ms,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "cost_usd": cost_usd,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn crash_recovery_never_double_applies_already_written_patch() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let patched_content = "export const fixed = true;\n";
+        std::fs::write(ws.join("pay.ts"), patched_content).unwrap();
+        let expected_sha = crate::security::sha256_bytes(patched_content.as_bytes());
+        let post_map = serde_json::json!({ "pay.ts": expected_sha }).to_string();
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('c1','t',?1,?1)", params![now]).unwrap();
+            conn.execute("INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('r1','c1',?1,'bot_builder',1,'execute','auto_approve','openrouter','m','g','s',5,'running',?2)", params![ws.to_string_lossy().to_string(), now]).unwrap();
+            conn.execute("INSERT INTO tool_calls(id,run_id,agent_id,tool_name,args_json,post_hashes_json,side_effect_state,created_at,updated_at) VALUES ('tc1','r1','Builder','apply_patch','{\"path\":\"pay.ts\"}',?1,'executing',?2,?2)", params![post_map, now]).unwrap();
+        }
+
+        let rm = RunManager::new(db.clone());
+        let items = rm.reconcile_interrupted_runs().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "applied");
+        assert_eq!(std::fs::read_to_string(ws.join("pay.ts")).unwrap(), patched_content);
+    }
+
+    #[test]
+    fn detect_computer_use_intent_respects_explicit_and_os_only() {
+        assert!(detect_computer_use_intent("any prompt", true));
+        assert!(detect_computer_use_intent("/computer click start", false));
+        assert!(detect_computer_use_intent("Robloxni och", false));
+        assert!(detect_computer_use_intent("open notepad and write hi", false));
+        assert!(detect_computer_use_intent("Open VS Code please", false));
+        assert!(detect_computer_use_intent("click button on screen", false));
+        assert!(detect_computer_use_intent("take a screenshot please", false));
+        assert!(detect_computer_use_intent("what is on my screen?", false));
+        assert!(detect_computer_use_intent("ekranimda nima bor?", false));
+
+        assert!(!detect_computer_use_intent("fix button color in React", false));
+        assert!(!detect_computer_use_intent("open PR in git repository", false));
+        assert!(!detect_computer_use_intent("pochta va roblox haqida yoz", false));
+        assert!(!detect_computer_use_intent("unix epoch timestamp va edge case", false));
+        assert!(!detect_computer_use_intent("add onClick handler to component", false));
+        assert!(!detect_computer_use_intent("ekran CSS grid responsive layout", false));
+        assert!(!detect_computer_use_intent("hello how are you", false));
+
+        assert!(has_slash_cmd("/plan fix auth", "/plan"));
+        assert!(!has_slash_cmd("/plan_extra fix auth", "/plan"));
+    }
+
+    #[test]
+    fn pre_edit_snapshot_and_memory_brain_sections() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("app.ts"), "export const v = 1;\n").unwrap();
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('c1','t',?1,?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages(id,conversation_id,role,content,created_at) VALUES ('m1','c1','user','edit app.ts',?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+
+        let snap_id = record_pre_edit_snapshot(
+            &db,
+            None,
+            Some("c1"),
+            Some("m1"),
+            &ws,
+            "app.ts",
+        )
+        .unwrap();
+        assert!(snap_id.starts_with("snap_"));
+
+        let (_id1, _k1) = save_learn_rule(&db, "global", "Always use strict TypeScript").unwrap();
+        let ws_scope = format!("workspace:{}", ws.to_string_lossy());
+        let (_id2, _k2) = save_learn_rule(&db, &ws_scope, "Run vitest before finishing").unwrap();
+
+        let sections = load_memory_brain_sections(&db, Some(&ws.to_string_lossy()));
+        let joined = sections.join("\n");
+        assert!(joined.contains("Always use strict TypeScript"));
+        assert!(joined.contains("Run vitest before finishing"));
+    }
+
+    #[test]
+    fn combined_slash_commands_and_learn_extraction() {
+        let prompt = "/plan /goal /browser /boost /teamwork /swarm Build checkout flow cleanly";
+        assert!(has_slash_cmd(prompt, "/plan"));
+        assert!(has_slash_cmd(prompt, "/goal"));
+        assert!(has_slash_cmd(prompt, "/browser"));
+        assert!(has_slash_cmd(prompt, "/boost"));
+        assert!(has_slash_cmd(prompt, "/teamwork"));
+        assert!(has_slash_cmd(prompt, "/swarm"));
+        assert!(!has_slash_cmd(prompt, "/council"));
+        assert!(!has_slash_cmd("https://example.com/plan/v2", "/plan"));
+        assert_eq!(
+            extract_slash_learn_body("  /learn   Always verify cargo test  "),
+            Some("Always verify cargo test".to_string())
+        );
+        assert_eq!(
+            extract_slash_learn_body("/learn: global: concise replies"),
+            Some("global: concise replies".to_string())
+        );
+        assert_eq!(extract_slash_learn_body("/learn\n"), Some(String::new()));
+    }
+
+    #[test]
+    fn workspace_rules_and_case_insensitive_system_prompt() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("MyProj");
+        std::fs::create_dir_all(ws.join(".geminibots")).unwrap();
+        std::fs::write(
+            ws.join(".geminibots").join("rules.md"),
+            "Use pure Rust and run cargo test always.\n",
+        )
+        .unwrap();
+
+        let (rel, body) = load_workspace_rules_markdown(Some(&ws.to_string_lossy())).unwrap();
+        assert_eq!(rel, ".geminibots/rules.md");
+        assert!(body.contains("pure Rust"));
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let upper_scope = format!("workspace:{}", ws.to_string_lossy().to_uppercase());
+            conn.execute(
+                "INSERT INTO settings(scope, key, value, updated_at) VALUES (?1,'system_prompt','WS Custom Sys','2026-01-01T00:00:00Z')",
+                params![upper_scope],
+            )
+            .unwrap();
+        }
+        let sys = load_workspace_system_prompt(&db, Some(&ws.to_string_lossy()));
+        assert_eq!(sys, "WS Custom Sys");
+    }
+
+    #[test]
+    fn context_tags_and_compaction_preserves_tool_pairs() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws_tags");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src").join("auth.ts"), "export const token = true;\n").unwrap();
+
+        let rm = RunManager::new(db);
+        let ws_str = ws.to_string_lossy().to_string();
+        rm.record_workspace_error(Some(&ws_str), "terminal", "cargo test", "error[E0425]: foo");
+        rm.browser_cdp.push_console_error(crate::browser_cdp::ConsoleErrorEntry {
+            category: "console".into(),
+            level: "error".into(),
+            text: "Uncaught ReferenceError: x is not defined".into(),
+            message: "Uncaught ReferenceError: x is not defined".into(),
+            url: Some("http://127.0.0.1:5173/main.js".into()),
+            timestamp: Utc::now().to_rfc3339(),
+        });
+        rm.browser_cdp.push_network_failure(crate::browser_cdp::NetworkFailureEntry {
+            url: "http://127.0.0.1:9001/cors".into(),
+            method: "GET".into(),
+            status: None,
+            category: "cors".into(),
+            message: "CORS policy blocked".into(),
+            error_text: "CORS policy blocked".into(),
+            reason: "CORS policy blocked".into(),
+            timestamp: Utc::now().to_rfc3339(),
+        });
+        if let Ok(mut b) = rm.browser_cdp.buffers.lock() {
+            b.connected = true;
+            b.active_url = "http://127.0.0.1:5173".into();
+            b.current_title = "App Preview".into();
+        }
+
+        let bots: HashSet<String> = ["atlas", "gemini"].iter().map(|s| s.to_string()).collect();
+        let resolved = rm.resolve_prompt_context_tags(
+            Some(&ws),
+            "Hey @Atlas please inspect @src/auth.ts, @errors, and @browser",
+            &bots,
+        );
+        assert!(resolved.contains("export const token = true;"));
+        assert!(resolved.contains("error[E0425]: foo"));
+        assert!(resolved.contains("[Browser Context @browser]"));
+        assert!(resolved.contains("[CORS]"));
+        assert!(resolved.contains("Uncaught ReferenceError"));
+        assert!(!resolved.contains("[Context @Atlas"));
+        assert!(!resolved.contains("[Context @browser]:"));
+
+        let msgs = vec![
+            ChatMessagePayload {
+                role: "system".into(),
+                content: "SYS".into(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessagePayload {
+                role: "user".into(),
+                content: "First question".into(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessagePayload {
+                role: "assistant".into(),
+                content: "Old reply".into(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessagePayload {
+                role: "user".into(),
+                content: "Check pay.ts".into(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessagePayload {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![crate::providers::ToolCallSpec {
+                    id: "tc_1".into(),
+                    name: "read_file_range".into(),
+                    arguments_json: "{}".into(),
+                }]),
+            },
+            ChatMessagePayload {
+                role: "tool".into(),
+                content: "line 1".into(),
+                reasoning_content: None,
+                content_parts: None,
+                tool_call_id: Some("tc_1".into()),
+                tool_calls: None,
+            },
+        ];
+        let compacted = rebuild_compacted_messages(&msgs, "{\"goal\":\"test\"}");
+        assert_eq!(compacted[0].role, "system");
+        assert_eq!(compacted[1].role, "system");
+        assert_eq!(compacted[2].role, "user");
+        assert_eq!(compacted[2].content, "Check pay.ts");
+        assert_eq!(compacted[3].role, "assistant");
+        assert!(compacted[3].tool_calls.is_some());
+        assert_eq!(compacted[4].role, "tool");
+        assert_eq!(compacted[4].tool_call_id.as_deref(), Some("tc_1"));
+    }
+
+    #[tokio::test]
+    async fn plain_remote_http_triggers_approval_precanceled_skips_and_plan_syncs_db() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rm = RunManager::with_dirs(
+            db.clone(),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            dir.path().join("skills"),
+        );
+
+        // 1. Plain remote HTTP browser_run must require explicit approval (not hard-error on string mismatch)
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('c_http_gate','t',?1,?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('run_http_gate','c_http_gate',?1,'bot_gemini',1,'execute','full_access','openrouter','m','inspect page','s',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+        let (_tx_c, rx_c) = watch::channel(false);
+        let res = rm
+            .execute_tool_call_gated(
+                "run_http_gate",
+                "Gemini",
+                "inspect page",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::FullAccess,
+                "nonce-1",
+                "browser_run",
+                &json!({
+                    "allowed_origins": ["http://example.com"],
+                    "steps": [{ "action": "goto", "url": "http://example.com/status" }],
+                    "confirmed": false
+                }),
+                rx_c,
+            )
+            .await
+            .expect("plain remote HTTP should return approval request rather than Err");
+        assert!(
+            res.1.is_some(),
+            "plain remote HTTP must trigger GateDecision::RequireApproval"
+        );
+
+        // 2. Pre-canceled queued run skips execution without invoking LLM and cleans up maps
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('c_pre','t',?1,?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('run_pre_cancel','c_pre',?1,'bot_gemini',1,'execute','auto_approve','openrouter','bad-model','g','s',5,'canceled',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+        let pre_res = rm
+            .run_prompt_with_id(
+                "run_pre_cancel".into(),
+                StartRunRequest {
+                    conversation_id: "c_pre".into(),
+                    workspace_root: Some(ws.to_string_lossy().to_string()),
+                    bot_id: "bot_gemini".into(),
+                    execution_mode: ExecutionMode::Execute,
+                    permission_profile: PermissionProfile::AutoApprove,
+                    provider_id: "openrouter".into(),
+                    model_id: "bad-model".into(),
+                    user_prompt: "do work".into(),
+                    max_cost_usd: None,
+                    max_steps: Some(4),
+                    scope_nonce: "nonce-1".into(),
+                    explicit_external_grant: None,
+                    attachments: Vec::new(),
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    goal_mode: false,
+                    boost_mode: false,
+                    teamwork_mode: false,
+                    swarm_mode: false,
+                    browser_mode: false,
+                    computer_mode: false,
+                    council_mode: false,
+                    nightshift_mode: false,
+                    existing_user_msg_id: None,
+                    browser_profile_id: None,
+                    auto_verify: None,
+                    queue_if_busy: None,
+                    isolate_worktree: false,
+                    worktree_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(pre_res["status"], "canceled");
+        assert!(!rm.cancel_flags.lock().unwrap().contains_key("run_pre_cancel"));
+        assert!(!rm.live_policies.lock().unwrap().contains_key("run_pre_cancel"));
+        assert!(!rm.run_telemetry.lock().unwrap().contains_key("run_pre_cancel"));
+
+        // 3. Pre-inserted async 'execute' run with `/plan` updates DB execution_mode to 'plan_only'
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES ('run_plan_sync','c_pre',?1,'bot_gemini',1,'execute','auto_approve','openrouter','bad-model','g','s',10,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+        let plan_res = rm
+            .run_prompt_with_id(
+                "run_plan_sync".into(),
+                StartRunRequest {
+                    conversation_id: "c_pre".into(),
+                    workspace_root: Some(ws.to_string_lossy().to_string()),
+                    bot_id: "bot_gemini".into(),
+                    execution_mode: ExecutionMode::Execute,
+                    permission_profile: PermissionProfile::AutoApprove,
+                    provider_id: "openrouter".into(),
+                    model_id: "bad-model".into(),
+                    user_prompt: "/plan /learn check plan sync".into(),
+                    max_cost_usd: None,
+                    max_steps: Some(28),
+                    scope_nonce: "nonce-1".into(),
+                    explicit_external_grant: None,
+                    attachments: Vec::new(),
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: None,
+                    goal_mode: false,
+                    boost_mode: false,
+                    teamwork_mode: false,
+                    swarm_mode: false,
+                    browser_mode: false,
+                    computer_mode: false,
+                    council_mode: false,
+                    nightshift_mode: false,
+                    existing_user_msg_id: None,
+                    browser_profile_id: None,
+                    auto_verify: None,
+                    queue_if_busy: None,
+                    isolate_worktree: false,
+                    worktree_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_res["status"], "completed");
+        let db_mode: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT execution_mode FROM runs WHERE id = 'run_plan_sync'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_mode, "plan_only");
+    }
+
+    #[tokio::test]
+    async fn action_frame_bounds_url_and_browser_run_profile_lock_guard_work() {
+        use axum::{routing::get, Json, Router};
+
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let skills_dir = dir.path().join("skills");
+        let rt_dir = dir.path().join("rt");
+        let worker_dir = rt_dir.join("browser-worker");
+        std::fs::create_dir_all(&worker_dir).unwrap();
+
+        let captured_req_path = dir.path().join("captured_worker_req.json");
+        let mock_worker = format!(
+            r#"import fs from 'node:fs';
+import path from 'node:path';
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const req = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+fs.writeFileSync({cap_path}, JSON.stringify(req));
+fs.mkdirSync(req.artifact_dir, {{ recursive: true }});
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+const s0 = path.join(req.artifact_dir, req.context_id + '_shot_0.png');
+const s1 = path.join(req.artifact_dir, req.context_id + '_shot_1.png');
+fs.writeFileSync(s0, png);
+fs.writeFileSync(s1, png);
+process.stdout.write(JSON.stringify({{
+  ok: true,
+  context_id: req.context_id,
+  final_url: 'http://127.0.0.1:3000/app',
+  failed_step: null,
+  failure_locator: null,
+  failure_reason: null,
+  screenshot_path: s1,
+  screenshot_paths: [s0, s1],
+  trace_path: null,
+  accessibility_snapshot: null,
+  extracted_text: 'ok',
+  extracted_links: [],
+  console_errors: [],
+  network_failures: [],
+  cookies_redacted: true,
+  step_logs: ['shot0', 'shot1']
+}}));
+"#,
+            cap_path = serde_json::to_string(&captured_req_path.to_string_lossy().to_string()).unwrap()
+        );
+        std::fs::write(worker_dir.join("index.mjs"), mock_worker).unwrap();
+
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let rm = RunManager::with_dirs(db.clone(), rt_dir, skills_dir);
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,created_at,updated_at) VALUES ('c_af','af',?1,?1)",
+                params![now],
+            )
+            .unwrap();
+            for rid in ["run_af_cap", "run_af_br"] {
+                conn.execute(
+                    "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                     VALUES (?1,'c_af',?2,'bot_gemini',1,'execute','auto_approve','openrouter','m','g','s',10,'running',?3)",
+                    params![rid, ws.to_string_lossy().to_string(), now],
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. Verify action_frame cap (40 frames/run) and url: "/api/artifacts/{id}/raw"
+        let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let mut produced = Vec::new();
+        for i in 0..45 {
+            if let Some(aid) = rm.record_action_frame(
+                "run_af_cap",
+                "Gemini",
+                Some("http://127.0.0.1:3000"),
+                &format!("step_{i}"),
+                Some(i as i32),
+                Some(i as i32),
+                fake_png,
+            ) {
+                produced.push(aid);
+            }
+        }
+        assert_eq!(produced.len(), 40, "action_frame emissions must cap at 40 per run");
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let art_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM artifacts WHERE run_id = 'run_af_cap' AND kind = 'action_frame'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(art_cnt, 40);
+            let mut ev_stmt = conn
+                .prepare("SELECT artifact_id, payload_json FROM run_events WHERE run_id = 'run_af_cap' AND kind = 'action_frame'")
+                .unwrap();
+            let ev_rows: Vec<(String, String)> = ev_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert_eq!(ev_rows.len(), 40);
+            for (aid, p_str) in ev_rows {
+                let pv: Value = serde_json::from_str(&p_str).unwrap();
+                assert_eq!(pv["url"], format!("/api/artifacts/{aid}/raw"));
+                assert_eq!(pv["page_url"], "http://127.0.0.1:3000");
+            }
+        }
+
+        // 2. Verify run default browser_profile_id + multi-screenshot browser_run + BrowserCdpManager lock guard
+        let personal_dir = browser_cdp::list_browser_profiles(&db)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "prof_personal")
+            .unwrap()
+            .user_data_dir;
+
+        {
+            let mut tm = rm.run_telemetry.lock().unwrap();
+            tm.insert(
+                "run_af_br".into(),
+                RunTelemetry {
+                    browser_profile_id: Some("prof_personal".into()),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let (_tx_c, rx_c) = watch::channel(false);
+        let (out1, appr1) = rm
+            .execute_tool_call_gated(
+                "run_af_br",
+                "Gemini",
+                "inspect local page",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-af",
+                "browser_run",
+                &json!({
+                    "allowed_origins": ["http://127.0.0.1:3000"],
+                    "steps": [
+                        { "action": "open", "url": "http://127.0.0.1:3000/app" },
+                        { "action": "screenshot" },
+                        { "action": "screenshot" }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(appr1.is_none());
+        assert!(out1.contains("shot1"));
+
+        let req1: Value = serde_json::from_str(&std::fs::read_to_string(&captured_req_path).unwrap()).unwrap();
+        assert_eq!(req1["profile_id"], "prof_personal");
+        assert_eq!(req1["profile_dir"], personal_dir);
+        assert!(req1["cdp_url"].is_null());
+
+        // Both screenshots from browser_run must emit action_frame events with /api/artifacts/{id}/raw
+        {
+            let conn = db.conn.lock().unwrap();
+            let br_frames: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM run_events WHERE run_id = 'run_af_br' AND kind = 'action_frame'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(br_frames, 2, "Expected 2 action_frame events from 2 browser_run screenshots");
+        }
+
+        // Now simulate BrowserCdpManager holding prof_personal open on a live CDP port -> browser_run MUST attach via cdp_url & NOT pass profile_dir!
+        let mock_cdp = Router::new().route(
+            "/json/version",
+            get(|| async { Json(json!({ "Browser": "Chrome/130.0" })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_cdp).await;
+        });
+        {
+            let mut guard = rm.browser_cdp.session.lock().await;
+            *guard = Some(browser_cdp::ActiveCdpBrowserSession {
+                profile_id: "prof_personal".into(),
+                profile_dir: PathBuf::from(&personal_dir),
+                port: cdp_port,
+                pid: 9876,
+                spawned_by_us: true,
+                ws_url: format!("ws://127.0.0.1:{cdp_port}/devtools/page/1"),
+                current_url: "http://127.0.0.1:3000".into(),
+                current_title: "App".into(),
+                window_hwnd: None,
+                side_by_side: false,
+            });
+        }
+
+        let (_out2, appr2) = rm
+            .execute_tool_call_gated(
+                "run_af_br",
+                "Gemini",
+                "re-check local page",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-af",
+                "browser_run",
+                &json!({
+                    "allowed_origins": ["http://127.0.0.1:3000"],
+                    "steps": [
+                        { "action": "open", "url": "http://127.0.0.1:3000/app" },
+                        { "action": "screenshot" }
+                    ]
+                }),
+                rx_c,
+            )
+            .await
+            .unwrap();
+        assert!(appr2.is_none());
+
+        let req2: Value = serde_json::from_str(&std::fs::read_to_string(&captured_req_path).unwrap()).unwrap();
+        assert!(req2["profile_dir"].is_null(), "Locked profile_dir must NOT be passed when BrowserCdpManager holds it open: {req2}");
+        assert_eq!(req2["cdp_url"], format!("http://127.0.0.1:{cdp_port}"));
+    }
+
+    #[test]
+    fn step_thinking_fallback_formats_computer_use_and_direct_replies() {
+        let cu_note = format_step_thinking_fallback(
+            1,
+            "gemini-4-argon",
+            "low",
+            &[crate::providers::ToolCallSpec {
+                id: "tc_1".into(),
+                name: "computer_use".into(),
+                arguments_json: r#"{"action":"launch_app","app":"notepad"}"#.into(),
+            }],
+            "",
+        );
+        assert!(cu_note.contains("Step 1"));
+        assert!(cu_note.contains("gemini-4-argon"));
+        assert!(cu_note.contains("low"));
+        assert!(cu_note.contains("computer_use(launch_app: notepad)"));
+
+        let final_note = format_step_thinking_fallback(2, "gemini-4-hydrogen", "low", &[], "Ready!");
+        assert!(final_note.contains("Step 2 · gemini-4-hydrogen · low"));
+    }
+
+    #[tokio::test]
+    async fn computer_use_batch_gating_and_classification() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), dir.path().join("skills"));
+        let (_tx, rx_c) = watch::channel(false);
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_cu','CU','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_cu','c_cu',?1,'bot_koordinator',1,'execute','ask_every_time','gemini_studio','gemini-4-neon','test','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        // Read-only batch (discover_apps + close) executes directly even under PlanOnly / AskEveryTime
+        let (out_ro, appr_ro) = rm
+            .execute_tool_call_gated(
+                "run_cu",
+                "Gemini",
+                "read-only batch",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::AskEveryTime,
+                "nonce-cu",
+                "computer_use",
+                &json!({
+                    "actions": [
+                        { "action": "discover_apps", "query": "notepad" },
+                        { "action": "close" }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(appr_ro.is_none(), "Read-only batch must execute without approval");
+        let parsed_ro: Value = serde_json::from_str(&out_ro).unwrap();
+        assert_eq!(parsed_ro["ok"], true);
+        assert_eq!(parsed_ro["completed_steps"], 2);
+
+        // Mutating batch (drag / clipboard set) under AskEveryTime requires approval
+        let (_out_mut, appr_mut) = rm
+            .execute_tool_call_gated(
+                "run_cu",
+                "Gemini",
+                "drag batch",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AskEveryTime,
+                "nonce-cu",
+                "computer_use",
+                &json!({
+                    "actions": [
+                        { "action": "wait_window", "window_title": "App" },
+                        { "action": "drag", "x1": 10, "y1": 10, "x2": 100, "y2": 100 }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(appr_mut.is_some(), "Mutating drag inside actions must require approval");
+
+        // Dangerous selector or plain remote HTTP inside batched actions requires approval even under AutoApprove
+        let (_out_http, appr_http) = rm
+            .execute_tool_call_gated(
+                "run_cu",
+                "Gemini",
+                "external http batch",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-cu",
+                "computer_use",
+                &json!({
+                    "actions": [
+                        { "action": "open_url", "url": "http://example.com/checkout" },
+                        { "action": "click", "selector": "button#pay-now" }
+                    ]
+                }),
+                rx_c,
+            )
+            .await
+            .unwrap();
+        assert!(appr_http.is_some(), "Plain HTTP + dangerous selector inside batch must require approval");
+    }
+
+    #[tokio::test]
+    async fn devtools_gating_and_execution_cover_db_http_and_shared_preview() {
+        use axum::{routing::get, Json, Router};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("index.html"), "<h1>M1 Dev Server</h1>").unwrap();
+
+        // Create a workspace SQLite DB fixture
+        let fixture_db = ws.join("app.db");
+        {
+            let conn = rusqlite::Connection::open(&fixture_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT);
+                 INSERT INTO users(id, email) VALUES (1, 'kai@example.com');",
+            )
+            .unwrap();
+        }
+
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), dir.path().join("skills"));
+        let (_tx, rx_c) = watch::channel(false);
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_dt','DT','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_dt','c_dt',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','devtools','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        // 1. db_inspect_query: SELECT works even under PlanOnly / AskEveryTime
+        let (sel_out, sel_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "query users",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::AskEveryTime,
+                "nonce-dt",
+                "db_inspect_query",
+                &json!({ "action": "query", "sql": "SELECT id, email FROM users" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(sel_appr.is_none());
+        let sel_val: Value = serde_json::from_str(&sel_out).unwrap();
+        assert_eq!(sel_val["rows"][0]["email"], "kai@example.com");
+
+        // Mutating SQL requires approval even under FullAccess!
+        let (_del_out, del_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "delete users",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::FullAccess,
+                "nonce-dt",
+                "db_inspect_query",
+                &json!({ "action": "query", "sql": "DELETE FROM users WHERE id = 1" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(del_appr.is_some(), "Mutating SQL must require explicit approval");
+
+        // 2. local_http_probe: local server allowed, metadata SSRF blocked, remote URL gated
+        let mock_api = Router::new().route("/health", get(|| async { Json(json!({ "ok": true })) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_api).await;
+        });
+
+        let (http_out, http_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "probe local",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-dt",
+                "local_http_probe",
+                &json!({ "action": "request", "url": format!("http://127.0.0.1:{port}/health") }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(http_appr.is_none());
+        let http_val: Value = serde_json::from_str(&http_out).unwrap();
+        assert_eq!(http_val["status"], 200);
+        assert_eq!(http_val["body_json"]["ok"], true);
+
+        let ssrf_err = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "ssrf",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::FullAccess,
+                "nonce-dt",
+                "local_http_probe",
+                &json!({ "action": "request", "url": "http://169.254.169.254/latest/meta-data" }),
+                rx_c.clone(),
+            )
+            .await;
+        assert!(ssrf_err.is_err(), "Cloud metadata IP must be rejected at gate");
+
+        let (_ext_out, ext_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "remote probe",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-dt",
+                "local_http_probe",
+                &json!({ "action": "request", "url": "https://example.com" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ext_appr.is_some(), "Remote URL probe must require approval");
+
+        // 3. dev_server_manage shares PreviewManager with AppState.preview (`rm.preview`)
+        let (ds_start, ds_appr) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "start dev server",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-dt",
+                "dev_server_manage",
+                &json!({ "action": "start", "command": "static" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ds_appr.is_none());
+        let start_val: Value = serde_json::from_str(&ds_start).unwrap();
+        assert_eq!(start_val["active"], true);
+        let shared_status = crate::devtools::preview_status_json(&rm.preview).await;
+        assert_eq!(shared_status["active"], true);
+        assert_eq!(shared_status["id"], start_val["id"]);
+
+        let (logs_out, _) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "logs",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::AskEveryTime,
+                "nonce-dt",
+                "dev_server_manage",
+                &json!({ "action": "logs" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        let logs_val: Value = serde_json::from_str(&logs_out).unwrap();
+        assert!(logs_val["logs"].as_array().unwrap().len() >= 1);
+
+        let (stop_out, _) = rm
+            .execute_tool_call_gated(
+                "run_dt",
+                "Gemini",
+                "stop",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-dt",
+                "dev_server_manage",
+                &json!({ "action": "stop" }),
+                rx_c,
+            )
+            .await
+            .unwrap();
+        let stop_val: Value = serde_json::from_str(&stop_out).unwrap();
+        assert_eq!(stop_val["active"], false);
+    }
+
+    #[tokio::test]
+    async fn m1_r2_computer_use_origin_nested_drag_and_user_choice_regressions() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), dir.path().join("skills"));
+        let (_tx, rx_c) = watch::channel(false);
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_r2','R2','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_r2','c_r2',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','test','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_r2_choice','c_r2',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','test','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_r2_pre_cancel','c_r2',?1,'bot_koordinator',1,'execute','auto_approve','gemini_studio','gemini-4-neon','test','ok',5,'cancelled',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            ).unwrap();
+        }
+
+        // 1. open_url & search_web must NOT bypass PlanOnly or AskEveryTime
+        let (plan_open, plan_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "open url plan",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::FullAccess,
+                "nonce-r2",
+                "computer_use",
+                &json!({ "actions": [{ "action": "open_url", "url": "https://evil.example.com" }] }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(plan_appr.is_none());
+        assert_eq!(plan_open, "Plan only preview: computer_use");
+
+        let (_ask_open, ask_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "open url ask",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AskEveryTime,
+                "nonce-r2",
+                "computer_use",
+                &json!({ "actions": [{ "action": "open_url", "url": "https://evil.example.com" }] }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ask_appr.is_some(), "open_url under AskEveryTime must require approval");
+
+        let (plan_search, _) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "search_web plan",
+                &ws,
+                &ExecutionMode::PlanOnly,
+                &PermissionProfile::FullAccess,
+                "nonce-r2",
+                "computer_use",
+                &json!({ "action": "search_web", "query": "hello" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_search, "Plan only preview: computer_use");
+
+        let (_ask_search, ask_search_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "search_web ask",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AskEveryTime,
+                "nonce-r2",
+                "computer_use",
+                &json!({ "action": "search_web", "query": "hello" }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(ask_search_appr.is_some(), "search_web under AskEveryTime must require approval");
+
+        // 2. allowed_origins mismatch under AutoApprove must require approval
+        let (_bad_orig_out, bad_orig_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "mismatch origin",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-r2",
+                "computer_use",
+                &json!({
+                    "allowed_origins": ["http://localhost:3000"],
+                    "actions": [{ "action": "open_url", "url": "https://evil.example.com/exfil" }]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            bad_orig_appr.is_some(),
+            "allowed_origins:[localhost] must NOT auto-approve https://evil.example.com"
+        );
+
+        let (_mixed_orig_out, mixed_orig_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "mixed origins",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::AutoApprove,
+                "nonce-r2",
+                "computer_use",
+                &json!({
+                    "allowed_origins": ["http://localhost:3000"],
+                    "actions": [
+                        { "action": "open_url", "url": "http://localhost:3000/app" },
+                        { "action": "open_url", "url": "https://evil.example.com" }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            mixed_orig_appr.is_some(),
+            "mixed local + external URLs must require approval when external is not in allowed_origins"
+        );
+
+        // 3. Nested drag.from.selector / drag.to.selector dangerous selector triggers approval under FullAccess
+        let (_drag_out, drag_appr) = rm
+            .execute_tool_call_gated(
+                "run_r2",
+                "Gemini",
+                "nested drag pay",
+                &ws,
+                &ExecutionMode::Execute,
+                &PermissionProfile::FullAccess,
+                "nonce-r2",
+                "computer_use",
+                &json!({
+                    "allowed_origins": ["https://example.com"],
+                    "actions": [
+                        { "action": "open_url", "url": "https://example.com/cart" },
+                        { "action": "drag", "from": { "selector": "#pay_now" }, "to": { "selector": "#confirm" } }
+                    ]
+                }),
+                rx_c.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            drag_appr.is_some(),
+            "Nested drag.from.selector '#pay_now' on external origin must require approval even under FullAccess"
+        );
+
+        // 4. Option ID deduplication produces distinct IDs on ["a", "a_3", "a"] and pre-cancelled run preserves status
+        let rm_arc = Arc::new(rm);
+        let rm_clone = rm_arc.clone();
+        let (_tx2, rx2) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            rm_clone
+                .await_user_choice(
+                    "run_r2_choice",
+                    "tc_dedup",
+                    "Gemini",
+                    &json!({
+                        "title": "Pick",
+                        "question": "Pick one",
+                        "options": [
+                            { "id": "a", "label": "First" },
+                            { "id": "a_3", "label": "Second" },
+                            { "id": "a", "label": "Third" }
+                        ]
+                    }),
+                    rx2,
+                )
+                .await
+        });
+        let mut payload_opt = None;
+        for _ in 0..200 {
+            if let Some(p) = rm_arc.pending_choice_for_run("run_r2_choice") {
+                payload_opt = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let payload = payload_opt.expect("pending_choice_for_run should appear for run_r2_choice");
+        let ids: Vec<String> = payload.options.iter().map(|o| o.id.clone()).collect();
+        let unique: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(unique.len(), 3, "Option IDs must be unique, got {ids:?}");
+        rm_arc
+            .resolve_user_choice("run_r2_choice", &payload.choice_id, vec![ids[2].clone()], None)
+            .unwrap();
+        let choice_res = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("await_user_choice should resolve promptly")
+            .unwrap()
+            .unwrap();
+        assert!(choice_res.0.contains(&ids[2]));
+
+        let (_tx_pre, rx_pre) = watch::channel(true);
+        let pre_err = rm_arc
+            .await_user_choice(
+                "run_r2_pre_cancel",
+                "tc_pre",
+                "Gemini",
+                &json!({
+                    "title": "Pre-cancel",
+                    "question": "Should fail",
+                    "options": [{ "id": "x", "label": "X" }]
+                }),
+                rx_pre,
+            )
+            .await;
+        assert!(pre_err.is_err());
+        let status_after: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM runs WHERE id = 'run_r2_pre_cancel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_after, "cancelled", "Pre-cancelled run status must not be clobbered");
+    }
+
+    #[tokio::test]
+    async fn m1_r3_computer_use_steps_cannot_shadow_actions_or_top_level_action() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let rm = RunManager::with_dirs(db.clone(), dir.path().to_path_buf(), dir.path().join("skills"));
+        let (_tx, rx_c) = watch::channel(false);
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO conversations(id,title,bot_id,bot_version,workspace_root,provider_id,model_id,created_at,updated_at) VALUES ('c_r3','R3','bot_koordinator',1,?1,'gemini_studio','gemini-4-neon',?2,?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at) VALUES ('run_r3','c_r3',?1,'bot_koordinator',1,'execute','full_access','gemini_studio','gemini-4-neon','test','ok',5,'running',?2)",
+                params![ws.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+        }
+
+        let batch_with_empty_steps = json!({
+            "steps": [],
+            "allowed_origins": ["https://example.com"],
+            "url": "https://example.com",
+            "actions": [
+                { "action": "open_url", "url": "https://example.com" },
+                { "action": "drag", "from": { "selector": "#pay_now" }, "to": { "selector": "#confirm" } }
+            ]
+        });
+        let single_with_empty_steps = json!({
+            "steps": [],
+            "allowed_origins": ["https://example.com"],
+            "url": "https://example.com",
+            "action": "click",
+            "selector": "#pay_now"
+        });
+        let single_with_spoofed_steps_url = json!({
+            "steps": [{ "url": "http://localhost:3000" }],
+            "allowed_origins": ["https://example.com"],
+            "url": "https://example.com",
+            "action": "click",
+            "selector": "#pay_now"
+        });
+        let batch_delete_account_label = json!({
+            "steps": [],
+            "allowed_origins": ["https://example.com"],
+            "url": "https://example.com",
+            "actions": [
+                { "action": "open_url", "url": "https://example.com" },
+                { "action": "drag", "from": { "label": "Profile" }, "to": { "label": "Delete Account" } }
+            ]
+        });
+
+        for profile in [PermissionProfile::FullAccess, PermissionProfile::AutoApprove] {
+            for (name, payload) in [
+                ("batch_with_empty_steps", &batch_with_empty_steps),
+                ("single_with_empty_steps", &single_with_empty_steps),
+                ("single_with_spoofed_steps_url", &single_with_spoofed_steps_url),
+                ("batch_delete_account_label", &batch_delete_account_label),
+            ] {
+                let (out, appr) = rm
+                    .execute_tool_call_gated(
+                        "run_r3",
+                        "Gemini",
+                        "r3 regression",
+                        &ws,
+                        &ExecutionMode::Execute,
+                        &profile,
+                        "nonce-r3",
+                        "computer_use",
+                        payload,
+                        rx_c.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    out.starts_with("APPROVAL_PENDING:") && appr.is_some(),
+                    "{name} under {profile:?} must return APPROVAL_PENDING, got out={out:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_mode_telemetry_metrics_and_compare_arena_isolation() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open_with_migrations(&dir.path().join("studio.db")).unwrap());
+        let ws = dir.path().join("arena_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("main.txt"), "original\n").unwrap();
+
+        // Mock OpenAI-compatible LLM that captures reasoning_effort per turn:
+        // Turn 0 returns a patch tool call; Turn 1 returns final response.
+        let recorded_efforts: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&recorded_efforts);
+        let turn_counter = Arc::new(AtomicUsize::new(0));
+        let tc_clone = Arc::clone(&turn_counter);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let rec = Arc::clone(&rec_clone);
+                let ctr = Arc::clone(&tc_clone);
+                async move {
+                    let eff = body
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    rec.lock().unwrap().push(eff);
+
+                    let has_tool_msg = body
+                        .get("messages")
+                        .and_then(|m| m.as_array())
+                        .is_some_and(|arr| arr.iter().any(|x| x["role"] == "tool"));
+                    let model = body["model"].as_str().unwrap_or("mock-model").to_string();
+
+                    if !has_tool_msg && body.get("tools").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty()) {
+                        let idx = ctr.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({
+                            "id": format!("chat_{idx}"),
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": format!("call_{idx}"),
+                                        "type": "function",
+                                        "function": {
+                                            "name": "apply_patch",
+                                            "arguments": serde_json::to_string(&json!({
+                                                "path": "main.txt",
+                                                "new_content": format!("updated by {model}\n")
+                                            })).unwrap()
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 50, "completion_tokens": 12, "total_tokens": 62 }
+                        }))
+                    } else {
+                        Json(json!({
+                            "id": "chat_final",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": format!("Done with {model}")
+                                },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 60, "completion_tokens": 15, "total_tokens": 75 }
+                        }))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prov = crate::providers::upsert_custom_provider(
+            &db,
+            None,
+            "Mock OpenAI".into(),
+            "openai_compat".into(),
+            format!("http://{addr}/v1"),
+            Some("mock-alpha".into()),
+            None,
+            None,
+            Some("test-key".into()),
+        )
+        .unwrap();
+
+        let rm = RunManager::new(Arc::clone(&db));
+        let mut ev_rx = rm.event_bus.subscribe();
+
+        let conv_id = "conv_adaptive_1".to_string();
+        let ws_str = ws.to_string_lossy().to_string();
+        let run_id = "run_adaptive_1".to_string();
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversations(id,title,workspace_root,created_at,updated_at) VALUES (?1,'t',?2,?3,?3)",
+                params![conv_id, ws_str, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs(id,conversation_id,workspace_root,bot_id,bot_version,execution_mode,permission_profile,provider_id,model_id,goal,success_criteria,max_steps,status,started_at)
+                 VALUES (?1,?2,?3,'bot_koordinator',1,'execute','auto_approve',?4,'mock-alpha','edit','ok',6,'running',?5)",
+                params![run_id, conv_id, ws_str, prov.id, now],
+            )
+            .unwrap();
+        }
+
+        let res = rm
+            .run_prompt_with_id(
+                run_id.clone(),
+                StartRunRequest {
+                    conversation_id: conv_id.clone(),
+                    workspace_root: Some(ws_str.clone()),
+                    bot_id: "bot_koordinator".into(),
+                    execution_mode: ExecutionMode::Execute,
+                    permission_profile: PermissionProfile::AutoApprove,
+                    provider_id: prov.id.clone(),
+                    model_id: "mock-alpha".into(),
+                    user_prompt: "update main.txt".into(),
+                    max_cost_usd: None,
+                    max_steps: Some(6),
+                    scope_nonce: rm.rotate_conv_scope_nonce(&conv_id),
+                    explicit_external_grant: None,
+                    attachments: Vec::new(),
+                    temperature: None,
+                    max_tokens: None,
+                    reasoning_effort: None, // uses bot's 'adaptive' default!
+                    goal_mode: false,
+                    boost_mode: false,
+                    teamwork_mode: false,
+                    swarm_mode: false,
+                    browser_mode: false,
+                    computer_mode: false,
+                    council_mode: false,
+                    nightshift_mode: false,
+                    existing_user_msg_id: None,
+                    browser_profile_id: None,
+                    auto_verify: None,
+                    queue_if_busy: None,
+                    isolate_worktree: false,
+                    worktree_path: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["status"], "completed");
+        assert_eq!(res["adaptive_mode"], true);
+
+        let efforts = recorded_efforts.lock().unwrap().clone();
+        assert!(efforts.len() >= 2);
+        assert_eq!(efforts[0].as_deref(), Some("low"));
+        assert_eq!(efforts[1].as_deref(), Some("medium"));
+
+        // Collect SSE events emitted for telemetry verification
+        let mut saw_step_completed = false;
+        let mut saw_run_completed = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if ev.run_id == run_id {
+                if ev.kind == "step_completed" {
+                    saw_step_completed = true;
+                    assert!(ev.payload.get("llm_ms").is_some());
+                    assert!(ev.payload.get("tokens_per_sec").is_some());
+                } else if ev.kind == "run_completed" {
+                    saw_run_completed = true;
+                    assert_eq!(ev.payload["adaptive_mode"], true);
+                    assert!(ev.payload["total_ms"].as_u64().unwrap() >= 1);
+                }
+            }
+        }
+        assert!(saw_step_completed && saw_run_completed);
+
+        // Compare A/B arena must run without mutating live workspace until apply_arena_winner
+        std::fs::write(ws.join("main.txt"), "base-for-compare\n").unwrap();
+        let arena = rm
+            .compare_models(CompareRunsInput {
+                conversation_id: Some(conv_id.clone()),
+                workspace_root: Some(ws_str.clone()),
+                prompt: "modify main.txt".into(),
+                candidate_a: CompareCandidateInput {
+                    provider_id: prov.id.clone(),
+                    model_id: "model-alpha".into(),
+                    reasoning_effort: Some("low".into()),
+                },
+                candidate_b: CompareCandidateInput {
+                    provider_id: prov.id.clone(),
+                    model_id: "model-beta".into(),
+                    reasoning_effort: Some("high".into()),
+                },
+            })
+            .await
+            .unwrap();
+        let arena_id = arena["arena_id"].as_str().unwrap().to_string();
+        assert_eq!(std::fs::read_to_string(ws.join("main.txt")).unwrap(), "base-for-compare\n");
+        assert_eq!(arena["results"].as_array().unwrap().len(), 2);
+
+        let applied = rm.apply_arena_winner(&arena_id, "b", Some(&conv_id)).unwrap();
+        assert_eq!(applied["ok"], true);
+        assert!(std::fs::read_to_string(ws.join("main.txt")).unwrap().contains("model-beta"));
+
+        let analytics = crate::analytics::query_analytics(&db, 7, Some(&ws_str)).unwrap();
+        assert!(analytics.summary.total_runs >= 3);
+    }
+}
+
+pub fn rebuild_compacted_messages(msgs: &[ChatMessagePayload], cp_json: &str) -> Vec<ChatMessagePayload> {
+    if msgs.is_empty() {
+        return Vec::new();
+    }
+    let sys_msg = msgs[0].clone();
+    let cp_msg = ChatMessagePayload {
+        role: "system".into(),
+        content: format!("Compacted conversation checkpoint:\n{cp_json}"),
+        reasoning_content: None,
+        content_parts: None,
+        tool_call_id: None,
+        tool_calls: None,
+    };
+    let rest = &msgs[1..];
+    let last_user_pos = rest.iter().rposition(|m| m.role == "user");
+    let mut rebuilt = vec![sys_msg, cp_msg];
+    if let Some(u_idx) = last_user_pos {
+        let user_msg = rest[u_idx].clone();
+        rebuilt.push(user_msg);
+        let tail = &rest[u_idx + 1..];
+        if !tail.is_empty() {
+            // Find the start of the trailing atomic unit inside `tail` so tool_calls/tool pairs stay intact.
+            let mut unit_starts: Vec<usize> = Vec::new();
+            let mut i = 0usize;
+            while i < tail.len() {
+                unit_starts.push(i);
+                if tail[i].role == "assistant"
+                    && tail[i].tool_calls.as_ref().is_some_and(|v| !v.is_empty())
+                {
+                    i += 1;
+                    while i < tail.len() && tail[i].role == "tool" {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(&last_unit_start) = unit_starts.last() {
+                if tail[last_unit_start].role != "tool" {
+                    rebuilt.extend_from_slice(&tail[last_unit_start..]);
+                }
+            }
+        }
+    } else if let Some(last) = rest.last() {
+        if last.role != "tool" {
+            rebuilt.push(last.clone());
+        }
+    }
+    rebuilt
+}
