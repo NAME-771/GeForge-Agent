@@ -47,7 +47,8 @@ describe('GeForge Agent Web Catalog & SSR Render', () => {
     expect(html).toContain('GeForge Agent');
     expect(html).toContain('Download for Windows (.exe)');
     expect(html).toContain('logo.png');
-    expect(html).toContain('gemini_bots_intro.mp4');
+    expect(html).not.toContain('gemini_bots_intro.mp4');
+    expect(html).not.toContain('<video');
     expect(html).toContain(RELEASES_FALLBACK_URL);
     expect(html).toContain('./privacy.html');
     expect(html).toContain('./terms.html');
@@ -62,19 +63,16 @@ describe('GeForge Agent Web Catalog & SSR Render', () => {
     expect(showcaseHtml.toLowerCase()).not.toContain('rainbow');
   });
 
-  it('ships required static brand logo, privacy/terms HTML, and intro video assets in public/', () => {
+  it('ships required static brand logo and privacy/terms HTML assets in public/', () => {
     const publicDir = path.resolve(process.cwd(), 'public');
     const logoStat = fs.statSync(path.join(publicDir, 'logo.png'));
-    const videoStat = fs.statSync(path.join(publicDir, 'gemini_bots_intro.mp4'));
     const privacyStat = fs.statSync(path.join(publicDir, 'privacy.html'));
     const termsStat = fs.statSync(path.join(publicDir, 'terms.html'));
 
     expect(logoStat.isFile()).toBe(true);
     expect(logoStat.size).toBeGreaterThan(50_000);
     expect(logoStat.size).toBeLessThan(600_000);
-
-    expect(videoStat.isFile()).toBe(true);
-    expect(videoStat.size).toBeGreaterThan(5_000_000);
+    expect(fs.existsSync(path.join(publicDir, 'gemini_bots_intro.mp4'))).toBe(false);
     expect(privacyStat.isFile()).toBe(true);
     expect(termsStat.isFile()).toBe(true);
   });

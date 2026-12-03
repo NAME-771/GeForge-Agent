@@ -12,7 +12,6 @@ import {
   KeyRound,
   Layers,
   Mic,
-  Play,
   PlugZap,
   RefreshCw,
   ShieldCheck,
@@ -38,7 +37,6 @@ import { BotAvatarPreview } from './components/BotAvatarPreview';
 import { OrbitalBackground } from './components/OrbitalBackground';
 import { ReleasePanel } from './components/ReleasePanel';
 import { StudioInteractiveShowcase } from './components/StudioInteractiveShowcase';
-import { VideoShowcase } from './components/VideoShowcase';
 
 const BOUNCER_ICONS = [
   { label: 'Blue Computer Use', icon: Bot },
@@ -94,7 +92,7 @@ export function App() {
           </a>
 
           <nav className="nav-links" aria-label="Primary navigation">
-            <a href="#showcase-video">Overview</a>
+            <a href="#capabilities">Overview</a>
             <a href="#studio-showcase">Studio</a>
             <a href="#modes">Modes</a>
             <a href="#models">Models</a>
@@ -187,9 +185,9 @@ export function App() {
                 <span>Download for Windows (.exe)</span>
               </a>
 
-              <a href="#showcase-video" className="agy-btn agy-btn-tonal hero-cta-btn">
-                <Play size={16} />
-                <span>Watch Studio Demo</span>
+              <a href="#studio-showcase" className="agy-btn agy-btn-tonal hero-cta-btn">
+                <ArrowDown size={16} />
+                <span>Explore Studio</span>
               </a>
             </div>
 
@@ -227,16 +225,8 @@ export function App() {
           </div>
         </section>
 
-        {/* Rounded Black Showcase Card (Video Demo) */}
-        <div className="showcase-black-stage">
-          <OrbitalBackground variant="starfield" />
-          <div className="showcase-stage-content">
-            <VideoShowcase />
-          </div>
-        </div>
-
         {/* Antigravity Icon Bouncers Strip */}
-        <section className="bouncer-section" aria-label="Core platform capabilities">
+        <section id="capabilities" className="bouncer-section" aria-label="Core platform capabilities">
           <div className="bouncer-strip">
             {BOUNCER_ICONS.map((item, idx) => {
               const Icon = item.icon;
@@ -521,7 +511,7 @@ export function App() {
             <div className="footer-columns">
               <div className="footer-col">
                 <div className="footer-col-title">Product</div>
-                <a href="#showcase-video">Overview</a>
+                <a href="#capabilities">Overview</a>
                 <a href="#studio-showcase">Interactive Studio</a>
                 <a href="#modes">Slash Commands</a>
                 <a href="#models">Gemini 4 Models</a>
