@@ -36,7 +36,7 @@ jobs:
         run: |
           test -f apps/web/dist/index.html
           test -f apps/web/dist/logo.png
-          test -f apps/web/dist/gemini_bots_intro.mp4
+          test ! -f apps/web/dist/gemini_bots_intro.mp4
           test -f apps/web/dist/privacy.html
           test -f apps/web/dist/terms.html
 
