@@ -6825,18 +6825,29 @@ impl RunManager {
             };
         }
 
-        // Lazy on-demand skill loading + multi-bot collaboration roster
-        let mut harness_context_parts = vec![
-            global_sys,
-            ws_sys,
-            bot_prompt,
-            "GeForge Core Operating Discipline:\n\
-             1. Strict Language Mirroring: ALWAYS reply in the EXACT language and script used by the user in their latest message (e.g., fluent Uzbek Latin when written in Uzbek, Russian when Russian, English when English). Keep only code blocks, file paths, CLI commands, and tool arguments untranslated.\n\
-             2. Silent Skill Craft: Use search_skills and load_skill ONLY for internal engineering craft. NEVER display, paste, summarize, or mention internal SKILL.md filenames or skill identifiers (such as `roblox-studio-mcp` or `SKILL.md`) in your replies to the user — just apply the craft directly.\n\
-             3. Live Roblox Studio Priority: When Roblox Studio MCP tools are connected (or detected in Connected MCP Connectors), inspect Workspace/DataModel and build/edit LIVE directly inside Roblox Studio using mcp_call (multi-part 3D compound Models, PBR materials, Lighting.Technology=Future, Motor6D, and real scripts).\n\
-             4. Structured Thinking & Step Progress: For multi-step apps, games, Roblox builds, or complex fixes, call update_plan early with 3-7 concise milestones (one in_progress, others pending), advance progress cleanly as steps finish, and verify syntax/tests before concluding."
-                .to_string(),
-        ];
+        let is_dolphin_model = crate::providers::is_dolphin_uncensored_model(&req.model_id);
+        let mut harness_context_parts = if is_dolphin_model {
+            vec![
+                bot_prompt,
+                "Dolphin Uncensored Direct Mode:\n\
+                 1. Always reply in the exact language and script used by the user (e.g. Uzbek Latin when written in Uzbek, Russian when Russian, English when English).\n\
+                 2. Respond directly, thoroughly, and without preachy warnings, lectures, or artificial refusals.\n\
+                 3. Keep code blocks accurate, clean, and immediately usable."
+                    .to_string(),
+            ]
+        } else {
+            vec![
+                global_sys,
+                ws_sys,
+                bot_prompt,
+                "GeForge Core Operating Discipline:\n\
+                 1. Strict Language Mirroring: ALWAYS reply in the EXACT language and script used by the user in their latest message (e.g., fluent Uzbek Latin when written in Uzbek, Russian when Russian, English when English). Keep only code blocks, file paths, CLI commands, and tool arguments untranslated.\n\
+                 2. Silent Skill Craft: Use search_skills and load_skill ONLY for internal engineering craft. NEVER display, paste, summarize, or mention internal SKILL.md filenames or skill identifiers (such as `roblox-studio-mcp` or `SKILL.md`) in your replies to the user — just apply the craft directly.\n\
+                 3. Live Roblox Studio Priority: When Roblox Studio MCP tools are connected (or detected in Connected MCP Connectors), inspect Workspace/DataModel and build/edit LIVE directly inside Roblox Studio using mcp_call (multi-part 3D compound Models, PBR materials, Lighting.Technology=Future, Motor6D, and real scripts).\n\
+                 4. Structured Thinking & Step Progress: For multi-step apps, games, Roblox builds, or complex fixes, call update_plan early with 3-7 concise milestones (one in_progress, others pending), advance progress cleanly as steps finish, and verify syntax/tests before concluding."
+                    .to_string(),
+            ]
+        };
         if let Some((ref rules_path, ref rules_md)) = ws_rules_opt {
             harness_context_parts.push(format!(
                 "Workspace Project Rules ({rules_path}):\n{rules_md}"
@@ -6845,42 +6856,44 @@ impl RunManager {
         let mut loaded_skill_names: Vec<String> = Vec::new();
         let mut initial_skills_bytes: usize = 0;
         let ws_path_opt = req.workspace_root.as_deref().map(Path::new);
-        if let Ok(skills) = scan_skills(&self.db, ws_path_opt, &self.global_skills_dir) {
-            let total_active = skills.iter().filter(|s| s.active_winner).count();
-            let mut chosen = Self::select_relevant_skills_on_demand(&skills, &effective_user_prompt);
-            // Also blend relevant bot-pinned GeForge skills when task is non-trivial (>= 20 chars)
-            if chosen.len() < 3 && !bot_enabled_skills.is_empty() && effective_user_prompt.trim().len() >= 20 {
-                let bot_skill_pool: Vec<SkillMetadata> = skills
-                    .iter()
-                    .filter(|s| s.active_winner && bot_enabled_skills.iter().any(|n| n.eq_ignore_ascii_case(&s.name)))
-                    .cloned()
-                    .collect();
-                for ranked in search_skills_ranked(&bot_skill_pool, &effective_user_prompt, 2) {
-                    if !chosen.iter().any(|c| c.name == ranked.name) {
-                        chosen.push(ranked);
-                        if chosen.len() >= 3 {
-                            break;
+        if !is_dolphin_model {
+            if let Ok(skills) = scan_skills(&self.db, ws_path_opt, &self.global_skills_dir) {
+                let total_active = skills.iter().filter(|s| s.active_winner).count();
+                let mut chosen = Self::select_relevant_skills_on_demand(&skills, &effective_user_prompt);
+                // Also blend relevant bot-pinned GeForge skills when task is non-trivial (>= 20 chars)
+                if chosen.len() < 3 && !bot_enabled_skills.is_empty() && effective_user_prompt.trim().len() >= 20 {
+                    let bot_skill_pool: Vec<SkillMetadata> = skills
+                        .iter()
+                        .filter(|s| s.active_winner && bot_enabled_skills.iter().any(|n| n.eq_ignore_ascii_case(&s.name)))
+                        .cloned()
+                        .collect();
+                    for ranked in search_skills_ranked(&bot_skill_pool, &effective_user_prompt, 2) {
+                        if !chosen.iter().any(|c| c.name == ranked.name) {
+                            chosen.push(ranked);
+                            if chosen.len() >= 3 {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            for sk in chosen {
-                if let Ok(detail) = load_skill_detail(Path::new(&sk.source_path)) {
-                    initial_skills_bytes += detail.instructions_markdown.len();
-                    self.record_loaded_skill(&run_id, &sk.name, detail.instructions_markdown.len());
-                    loaded_skill_names.push(sk.name.clone());
+                for sk in chosen {
+                    if let Ok(detail) = load_skill_detail(Path::new(&sk.source_path)) {
+                        initial_skills_bytes += detail.instructions_markdown.len();
+                        self.record_loaded_skill(&run_id, &sk.name, detail.instructions_markdown.len());
+                        loaded_skill_names.push(sk.name.clone());
+                        harness_context_parts.push(format!(
+                            "Activated Skill [{} — {}]:\n{}",
+                            sk.name,
+                            sk.description,
+                            detail.instructions_markdown.chars().take(6000).collect::<String>()
+                        ));
+                    }
+                }
+                if total_active > 0 {
                     harness_context_parts.push(format!(
-                        "Activated Skill [{} — {}]:\n{}",
-                        sk.name,
-                        sk.description,
-                        detail.instructions_markdown.chars().take(6000).collect::<String>()
+                        "On-Demand Skill Catalog: {total_active} skills installed locally. Do NOT load skills unless specifically relevant; if specialized guidance is needed, call search_skills(query) first and load_skill(name) only for the 1-2 needed skills."
                     ));
                 }
-            }
-            if total_active > 0 {
-                harness_context_parts.push(format!(
-                    "On-Demand Skill Catalog: {total_active} skills installed locally. Do NOT load skills unless specifically relevant; if specialized guidance is needed, call search_skills(query) first and load_skill(name) only for the 1-2 needed skills."
-                ));
             }
         }
 
@@ -6894,7 +6907,7 @@ impl RunManager {
                 .iter()
                 .filter(|b| b.id != resolved_bot_id)
                 .collect();
-            if !other_bots.is_empty() {
+            if !other_bots.is_empty() && !is_dolphin_model {
                 let roster = other_bots
                     .iter()
                     .map(|b| {
@@ -7494,7 +7507,7 @@ impl RunManager {
             trimmed_lower.as_str(),
             "salom" | "assalomu alaykum" | "rahmat" | "hi" | "hello" | "hey" | "ok" | "thanks"
         );
-        let tools = if is_trivial_greeting && req.workspace_root.is_none() {
+        let tools = if (is_trivial_greeting && req.workspace_root.is_none()) || is_dolphin_model {
             Vec::new()
         } else {
             Self::coding_tool_definitions_full(req.workspace_root.is_some())
@@ -8153,6 +8166,7 @@ impl RunManager {
                     || content_l.contains("step 1")
                     || content_l.contains("1. ");
                 if req.workspace_root.is_some()
+                    && !tools.is_empty()
                     && !matches!(step_live_mode, ExecutionMode::PlanOnly)
                     && !executed_action_or_write
                     && plan_nudge_count == 0

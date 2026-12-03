@@ -277,39 +277,41 @@ pub fn gemini_4_studio_catalog(now: &str) -> Vec<ModelMetadata> {
         .collect()
 }
 
-/// Curated GeForge model catalog for free & high-speed configured providers (OpenRouter Free, Groq, SambaNova, Cerebras, Google Gemini).
+pub fn is_dolphin_uncensored_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    lower.contains("dolphin") || lower.contains("venice/uncensored") || lower.contains("venice-edition")
+}
+
+pub fn is_kitsune_model(model_id: &str) -> bool {
+    model_id.trim().eq_ignore_ascii_case("kitsune")
+}
+
+/// Curated GeForge specialist models alongside Gemini 4 (Kitsune coding/Roblox specialist & Dolphin uncensored).
 pub fn geforge_curated_provider_models(now: &str) -> Vec<ModelMetadata> {
-    let entries: &[(&str, &str, &str, u64, bool)] = &[
-        ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free", "Nemotron 3 Ultra 550B (Free)", 131_072, false),
-        ("openrouter", "nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (Free)", 131_072, true),
-        ("openrouter", "nvidia/nemotron-3.5-lightning:free", "Nemotron 3.5 Lightning (Free)", 131_072, false),
-        ("openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "Nemotron 3 Nano Omni Reasoning (Free)", 131_072, true),
-        ("openrouter", "google/gemma-4-31b-it:free", "Gemma 4 31B IT (Free)", 131_072, true),
-        ("openrouter", "openrouter/free", "OpenRouter Free Auto Router", 128_000, false),
-        ("groq", "llama-3.3-70b-versatile", "Llama 3.3 70B Versatile (Groq)", 128_000, false),
-        ("groq", "llama-3.1-8b-instant", "Llama 3.1 8B Instant (Groq)", 128_000, false),
-        ("groq", "deepseek-r1-distill-llama-70b", "DeepSeek R1 Distill 70B (Groq)", 128_000, false),
-        ("sambanova", "Meta-Llama-3.3-70B-Instruct", "Llama 3.3 70B Instruct (SambaNova)", 128_000, false),
-        ("sambanova", "DeepSeek-V3-0324", "DeepSeek V3 0324 (SambaNova)", 128_000, false),
-        ("sambanova", "DeepSeek-R1-Distill-Llama-70B", "DeepSeek R1 Distill 70B (SambaNova)", 128_000, false),
-        ("cerebras", "llama-3.3-70b", "Llama 3.3 70B (Cerebras)", 128_000, false),
-        ("cerebras", "qwen-3-32b", "Qwen 3 32B (Cerebras)", 128_000, false),
-        ("google_gemini", "gemini-2.5-flash", "Gemini 2.5 Flash", 1_048_576, true),
-        ("google_gemini", "gemini-2.5-pro", "Gemini 2.5 Pro", 1_048_576, true),
+    let entries: &[(&str, &str, &str, u64, bool, bool)] = &[
+        ("gemini_studio", "kitsune", "Kitsune", 262_144, false, true),
+        (
+            "openrouter",
+            "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+            "Dolphin",
+            128_000,
+            false,
+            false,
+        ),
     ];
     entries
         .iter()
-        .map(|(pid, id, name, ctx, vision)| ModelMetadata {
+        .map(|(pid, id, name, ctx, vision, tools_ok)| ModelMetadata {
             id: (*id).to_string(),
             provider_id: (*pid).to_string(),
             name: (*name).to_string(),
             input_modalities: if *vision { vec!["text".into(), "image".into()] } else { vec!["text".into()] },
             output_modalities: vec!["text".into()],
             context_length: Some(*ctx),
-            max_output_tokens: Some(16_384),
-            supports_tools: Some(true),
+            max_output_tokens: Some(if *tools_ok { 32_768 } else { 8_192 }),
+            supports_tools: Some(*tools_ok),
             supports_streaming: Some(true),
-            supports_structured_output: Some(true),
+            supports_structured_output: Some(*tools_ok),
             prompt_price_per_m: Some(0.0),
             completion_price_per_m: Some(0.0),
             source_note: "GeForge Curated".to_string(),
@@ -862,6 +864,18 @@ pub async fn refresh_provider_models(db: &Database, provider_id: &str) -> Result
         }
     }
 
+    // Preserve curated GeForge flagship specialists (Kitsune, Dolphin) even after provider catalog refresh
+    for curated in geforge_curated_provider_models(&now)
+        .into_iter()
+        .filter(|m| m.provider_id == provider_id)
+    {
+        if let Some(existing) = fetched.iter_mut().find(|x| x.id == curated.id) {
+            *existing = curated;
+        } else {
+            fetched.push(curated);
+        }
+    }
+
     // Persist cache: mark missing previously-cached models as historical_only instead of deleting history!
     {
         let conn = db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
@@ -1076,12 +1090,14 @@ fn apply_studio_reasoning_params(
         effective_kind,
         "openrouter" | "openai" | "openai_compat" | "azure_openai" | "deepseek" | "xai"
     ) {
-        if let Some(explicit) = opts
-            .reasoning_effort
-            .map(|r| r.trim().to_ascii_lowercase())
-            .filter(|r| matches!(r.as_str(), "low" | "medium" | "high"))
-        {
-            body["reasoning_effort"] = json!(explicit);
+        if !is_dolphin_uncensored_model(effective_model_id) {
+            if let Some(explicit) = opts
+                .reasoning_effort
+                .map(|r| r.trim().to_ascii_lowercase())
+                .filter(|r| matches!(r.as_str(), "low" | "medium" | "high"))
+            {
+                body["reasoning_effort"] = json!(explicit);
+            }
         }
     }
 }
@@ -1299,26 +1315,49 @@ where
         effective_key,
         effective_model_id,
     ) = if provider.kind == "gemini_studio" {
-        let route = resolve_studio_model_route(model_id);
-        if let Some(nk) = key.clone() {
-            (
-                "nvidia_nim".to_string(),
-                "https://integrate.api.nvidia.com/v1".to_string(),
-                None,
-                None,
-                Some(nk),
-                route.nim_upstream_model.to_string(),
-            )
+        if is_kitsune_model(model_id) {
+            if let Some(nk) = key.clone() {
+                (
+                    "nvidia_nim".to_string(),
+                    "https://integrate.api.nvidia.com/v1".to_string(),
+                    None,
+                    None,
+                    Some(nk),
+                    "stepfun-ai/step-5-preview".to_string(),
+                )
+            } else {
+                let cloud_jwt = crate::google_auth::ensure_cloud_access_token(db).await?;
+                (
+                    "gemini_cloud".to_string(),
+                    cloud_base_url(),
+                    None,
+                    None,
+                    Some(cloud_jwt),
+                    "gemini-4-neon".to_string(),
+                )
+            }
         } else {
-            let cloud_jwt = crate::google_auth::ensure_cloud_access_token(db).await?;
-            (
-                "gemini_cloud".to_string(),
-                cloud_base_url(),
-                None,
-                None,
-                Some(cloud_jwt),
-                route.display_id.to_string(),
-            )
+            let route = resolve_studio_model_route(model_id);
+            if let Some(nk) = key.clone() {
+                (
+                    "nvidia_nim".to_string(),
+                    "https://integrate.api.nvidia.com/v1".to_string(),
+                    None,
+                    None,
+                    Some(nk),
+                    route.nim_upstream_model.to_string(),
+                )
+            } else {
+                let cloud_jwt = crate::google_auth::ensure_cloud_access_token(db).await?;
+                (
+                    "gemini_cloud".to_string(),
+                    cloud_base_url(),
+                    None,
+                    None,
+                    Some(cloud_jwt),
+                    route.display_id.to_string(),
+                )
+            }
         }
     } else {
         if provider.requires_key && key.is_none() {
@@ -1819,17 +1858,38 @@ where
                 })
                 .collect();
 
+            let effective_max_tokens = if is_dolphin_uncensored_model(&effective_model_id) {
+                max_tokens.min(8_192)
+            } else {
+                max_tokens
+            };
+            let model_disallows_tools = is_dolphin_uncensored_model(&effective_model_id)
+                || db.conn
+                    .lock()
+                    .ok()
+                    .and_then(|c| {
+                        c.query_row(
+                            "SELECT metadata_json FROM model_catalog_cache WHERE provider_id = ?1 AND model_id = ?2 LIMIT 1",
+                            params![provider_id, model_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                    })
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| v.get("supports_tools").and_then(|x| x.as_bool()))
+                    == Some(false);
+
             let mut body = json!({
                 "model": effective_model_id,
                 "messages": oai_msgs,
-                "max_tokens": max_tokens,
+                "max_tokens": effective_max_tokens,
                 "stream": true,
             });
             apply_studio_reasoning_params(&mut body, &effective_kind, &effective_model_id, &opts);
             if let Some(temp) = temperature {
                 body["temperature"] = json!(temp);
             }
-            if !tools.is_empty() {
+            if !tools.is_empty() && !model_disallows_tools {
                 body["tools"] = json!(tools
                     .iter()
                     .map(|t| json!({
@@ -1856,13 +1916,14 @@ where
             if effective_kind == "openrouter" {
                 headers.insert(
                     HeaderName::from_static("x-title"),
-                    HeaderValue::from_static("Gemini Bots Studio"),
+                    HeaderValue::from_static("GeForge Agent"),
                 );
             }
 
-            // Bounded retry for HTTP 401 (Cloud JWT refresh) and HTTP 429
+            // Bounded retry for HTTP 401 (Cloud JWT refresh), tool-unsupported fallback, and HTTP 429
             let mut attempt = 0u32;
             let mut refreshed_cloud_auth = false;
+            let mut stripped_unsupported_tools = false;
             let resp = loop {
                 let r = client
                     .post(&url)
@@ -1873,7 +1934,7 @@ where
                     .map_err(|e| {
                         if provider.kind == "gemini_studio" {
                             anyhow!(
-                                "Gemini Bots Cloud connection error ({model_id}): {}",
+                                "GeForge Studio connection error ({model_id}): {}",
                                 sanitize_studio_error(&e.to_string())
                             )
                         } else {
@@ -1881,17 +1942,31 @@ where
                         }
                     })?;
 
-                if effective_kind == "gemini_cloud"
-                    && r.status().as_u16() == 401
-                    && !refreshed_cloud_auth
-                {
+                let sc = r.status().as_u16();
+                if effective_kind == "gemini_cloud" && sc == 401 && !refreshed_cloud_auth {
                     refreshed_cloud_auth = true;
                     let new_jwt = crate::google_auth::force_refresh_cloud_access_token(db).await?;
                     headers.insert(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {new_jwt}"))?);
                     continue;
                 }
 
-                if r.status().as_u16() == 429 {
+                if !stripped_unsupported_tools && body.get("tools").is_some() && (sc == 400 || sc == 404) {
+                    let err_txt = r.text().await.unwrap_or_default();
+                    let lower_err = err_txt.to_ascii_lowercase();
+                    if lower_err.contains("tool") {
+                        stripped_unsupported_tools = true;
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("tools");
+                            obj.remove("tool_choice");
+                        }
+                        continue;
+                    }
+                    return Err(anyhow!(
+                        "endpoint={url} model={effective_model_id} status={sc} retry_after=None response={err_txt}"
+                    ));
+                }
+
+                if sc == 429 {
                     if effective_kind == "gemini_cloud" {
                         let txt = r.text().await.unwrap_or_default();
                         let (is_quota, msg) = format_cloud_429_message(&txt);
@@ -2268,5 +2343,22 @@ mod tests {
         );
         assert_eq!(vision_body["reasoning_effort"], "low");
         assert_eq!(vision_body["chat_template_kwargs"], json!({ "enable_thinking": false, "clear_thinking": true }));
+
+        let curated = geforge_curated_provider_models("2026-12-03T00:00:00Z");
+        assert_eq!(curated.len(), 2);
+        let kitsune = curated.iter().find(|m| m.id == "kitsune").unwrap();
+        assert_eq!(kitsune.name, "Kitsune");
+        assert_eq!(kitsune.supports_tools, Some(true));
+        let dolphin = curated.iter().find(|m| is_dolphin_uncensored_model(&m.id)).unwrap();
+        assert_eq!(dolphin.name, "Dolphin");
+        assert_eq!(dolphin.supports_tools, Some(false));
+        let mut dolphin_body = json!({});
+        apply_studio_reasoning_params(
+            &mut dolphin_body,
+            "openrouter",
+            &dolphin.id,
+            &CompletionRequestOptions { reasoning_effort: Some("high"), disable_thinking: false },
+        );
+        assert!(dolphin_body.get("reasoning_effort").is_none());
     }
 }

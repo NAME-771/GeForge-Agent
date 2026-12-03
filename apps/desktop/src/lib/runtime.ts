@@ -456,6 +456,8 @@ const MODEL_DISPLAY_FALLBACKS: Record<string, string> = {
   'gemini-4-neon': 'Gemini 4 Neon',
   'gemini-4-argon': 'Gemini 4 Argon',
   'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  kitsune: 'Kitsune',
+  'cognitivecomputations/dolphin-mistral-24b-venice-edition': 'Dolphin',
 };
 
 export function formatModelDisplayName(modelId: string, meta?: ModelMetadata | null): string {

@@ -30,6 +30,9 @@ const GEMINI_4_DESCRIPTIONS: Record<string, string> = {
   'gemini-4-neon': 'High-throughput 428B MoE agentic & DeepSWE engine (79–97 tok/s, adjustable reasoning).',
   'gemini-4-argon': 'Ultra-fast coding specialist for rapid diffs, repo edits, and tool harnesses (110–150 tok/s).',
   'gemini-4-hydrogen': 'Fast 320B MoE coding & native Vision engine for screenshots and Vision Bridge (43–54 tok/s).',
+  kitsune: 'Fast coding, Luau, 3D modeling & Roblox Studio MCP specialist engine with full tool calling.',
+  'cognitivecomputations/dolphin-mistral-24b-venice-edition':
+    'Dolphin (Venice Uncensored 24B) — direct uncensored chat model running cleanly without tool schema errors.',
 };
 
 export const ModelsStudioView: React.FC<Props> = ({

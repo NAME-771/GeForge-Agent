@@ -550,7 +550,7 @@ export function App() {
 
   const [selectedBotId, setSelectedBotId] = useState<string>('bot_koordinator');
   const [selectedProviderId, setSelectedProviderId] = useState<string>('gemini_studio');
-  const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-ultra');
+  const [selectedModelId, setSelectedModelId] = useState<string>('gemini-4-neon');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(() => {
     const saved = localStorage.getItem('gemini_bots_reasoning_effort');
     return saved === 'medium' || saved === 'high' || saved === 'adaptive' ? saved : 'low';
@@ -737,7 +737,7 @@ export function App() {
   const [compareAppliedNotice, setCompareAppliedNotice] = useState('');
   const [compareCandidateA, setCompareCandidateA] = useState<CompareCandidateSpec>({
     provider_id: 'gemini_studio',
-    model_id: 'gemini-4-ultra',
+    model_id: 'gemini-4-carbon',
     reasoning_effort: 'low',
   });
   const [compareCandidateB, setCompareCandidateB] = useState<CompareCandidateSpec>({
@@ -1257,7 +1257,7 @@ export function App() {
     );
     if (!currentStillExists) {
       const studioDefault =
-        modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-ultra') ||
+        modRes.models.find((m) => m.provider_id === 'gemini_studio' && m.id === 'gemini-4-neon') ||
         modRes.models.find((m) => m.provider_id === 'gemini_studio') ||
         modRes.models[0];
       if (studioDefault) {
@@ -1638,16 +1638,19 @@ export function App() {
     [models, selectedModelId, selectedProviderId],
   );
 
-  const gemini4Models = useMemo(
-    () => models.filter((m) => m.provider_id === 'gemini_studio'),
-    [models],
-  );
-  const readyExternalModels = useMemo(() => {
-    const readyPids = new Set(
-      providers.filter((p) => p.id !== 'gemini_studio' && (p.has_key || !p.requires_key)).map((p) => p.id),
-    );
-    return models.filter((m) => m.provider_id !== 'gemini_studio' && readyPids.has(m.provider_id)).slice(0, 24);
-  }, [models, providers]);
+  const gemini4Models = useMemo(() => {
+    const quickSpecs: Array<{ provider_id: string; id: string }> = [
+      { provider_id: 'gemini_studio', id: 'gemini-4-hydrogen' },
+      { provider_id: 'gemini_studio', id: 'gemini-4-carbon' },
+      { provider_id: 'gemini_studio', id: 'gemini-4-neon' },
+      { provider_id: 'gemini_studio', id: 'kitsune' },
+      { provider_id: 'openrouter', id: 'cognitivecomputations/dolphin-mistral-24b-venice-edition' },
+    ];
+    const picked = quickSpecs
+      .map((spec) => models.find((m) => m.provider_id === spec.provider_id && m.id === spec.id))
+      .filter((m): m is ModelMetadata => Boolean(m));
+    return picked.length > 0 ? picked : models.filter((m) => m.provider_id === 'gemini_studio');
+  }, [models]);
 
   const activeBot = useMemo(
     () => bots.find((b) => b.id === selectedBotId) || bots[0] || null,
@@ -4295,6 +4298,22 @@ export function App() {
     if (bot?.reasoning_effort) {
       handleChangeReasoningEffort(bot.reasoning_effort as ReasoningEffort);
     }
+    if (bot?.preferred_model_id && bot?.preferred_provider_id) {
+      const targetMeta = models.find(
+        (m) => m.provider_id === bot.preferred_provider_id && m.id === bot.preferred_model_id,
+      );
+      if (targetMeta) {
+        setSelectedProviderId(targetMeta.provider_id);
+        setSelectedModelId(targetMeta.id);
+        if (client) {
+          syncConvMeta(client, activeConvId, {
+            bot_id: bot.id,
+            provider_id: targetMeta.provider_id,
+            model_id: targetMeta.id,
+          });
+        }
+      }
+    }
   };
 
   const runCompareArena = async (
@@ -6316,6 +6335,12 @@ export function App() {
                                   )}
                                 {gemini4Models.map((m) => {
                                   const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
+                                  const badgeText =
+                                    m.id === 'kitsune'
+                                      ? 'Kitsune'
+                                      : m.id.includes('dolphin')
+                                        ? 'Uncensored'
+                                        : 'GeForge 4';
                                   return (
                                     <button
                                       key={`${m.provider_id}:${m.id}`}
@@ -6341,48 +6366,10 @@ export function App() {
                                       <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                         {formatModelDisplayName(m.id, m)}
                                       </span>
-                                      <span className="badge">GeForge 4</span>
+                                      <span className="badge">{badgeText}</span>
                                     </button>
                                   );
                                 })}
-                                {readyExternalModels.length > 0 && (
-                                  <>
-                                    <div style={{ fontSize: 11, color: 'var(--text-muted)', padding: '6px 6px 2px' }}>
-                                      Configured Providers
-                                    </div>
-                                    {readyExternalModels.map((m) => {
-                                      const isSel = m.id === selectedModelId && m.provider_id === selectedProviderId;
-                                      return (
-                                        <button
-                                          key={`${m.provider_id}:${m.id}`}
-                                          type="button"
-                                          className={`nav-btn ${isSel ? 'active' : ''}`}
-                                          style={{ minHeight: 30, padding: '4px 8px', fontSize: 12 }}
-                                          onClick={() => {
-                                            setSelectedProviderId(m.provider_id);
-                                            setSelectedModelId(m.id);
-                                            const prefEffort = modelPrefs[m.id]?.reasoning_effort;
-                                            if (prefEffort) {
-                                              handleChangeReasoningEffort(prefEffort);
-                                            }
-                                            setShowModelPopover(false);
-                                            if (client) {
-                                              syncConvMeta(client, activeConvId, {
-                                                provider_id: m.provider_id,
-                                                model_id: m.id,
-                                              });
-                                            }
-                                          }}
-                                        >
-                                          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                            {formatModelDisplayName(m.id, m)}
-                                          </span>
-                                          <span className="badge">{m.provider_id}</span>
-                                        </button>
-                                      );
-                                    })}
-                                  </>
-                                )}
                                 <button
                                   type="button"
                                   className="pill-btn"
