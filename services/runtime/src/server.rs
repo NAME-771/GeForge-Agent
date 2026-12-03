@@ -127,7 +127,13 @@ pub fn spawn_cloud_warmup() {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    spawn_cloud_warmup();
+    let has_local_nim_key = load_provider_key(&state.db, "gemini_studio")
+        .ok()
+        .flatten()
+        .is_some();
+    if !has_local_nim_key {
+        spawn_cloud_warmup();
+    }
 
     let cors = CorsLayer::new()
         .allow_origin(Any)

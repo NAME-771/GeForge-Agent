@@ -282,6 +282,72 @@ pub fn is_dolphin_uncensored_model(model_id: &str) -> bool {
     lower.contains("dolphin") || lower.contains("venice/uncensored") || lower.contains("venice-edition")
 }
 
+/// Builds concise ReAct `<tool_call>` instructions for models without native OpenAI `tools` support (e.g. Dolphin Venice).
+fn build_react_tools_instruction(tools: &[ToolDefinition]) -> String {
+    let mut lines = Vec::with_capacity(tools.len().min(16) + 4);
+    lines.push("TOOL CALL FORMAT (whenever an external action is needed):".to_string());
+    lines.push("Emit one or more XML blocks with valid JSON inside:".to_string());
+    lines.push("<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>".to_string());
+    lines.push("Available tools:".to_string());
+    for t in tools.iter().take(18) {
+        let props = t
+            .parameters
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .map(|m| m.keys().take(8).cloned().collect::<Vec<_>>().join(", "))
+            .unwrap_or_default();
+        let brief: String = t.description.chars().take(90).collect();
+        lines.push(format!("- {}({props}): {brief}", t.name));
+    }
+    lines.push("For normal questions or replies requiring no desktop/file/web/terminal action, answer directly without <tool_call>.".to_string());
+    lines.join("\n")
+}
+
+/// Extracts `<tool_call>{...}</tool_call>` JSON invocations and strips them from user-visible text.
+pub fn extract_react_tool_calls(content: &mut String, out_tools: &mut Vec<ToolCallSpec>) {
+    let mut parsed: Vec<ToolCallSpec> = Vec::new();
+    let mut cleaned = String::with_capacity(content.len());
+    let mut rest = content.as_str();
+    let mut idx = out_tools.len();
+    while let Some(start) = rest.find("<tool_call>") {
+        cleaned.push_str(&rest[..start]);
+        let after_open = &rest[start + "<tool_call>".len()..];
+        let Some(end_rel) = after_open.find("</tool_call>") else {
+            cleaned.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let raw_json = after_open[..end_rel].trim();
+        let raw_json = raw_json
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+        if let Ok(val) = serde_json::from_str::<Value>(raw_json) {
+            if let Some(name) = val.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                let args_val = val.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let arguments_json = if let Some(s) = args_val.as_str() {
+                    s.to_string()
+                } else {
+                    args_val.to_string()
+                };
+                parsed.push(ToolCallSpec {
+                    id: format!("react_call_{idx}"),
+                    name: name.to_string(),
+                    arguments_json,
+                });
+                idx += 1;
+            }
+        }
+        rest = &after_open[end_rel + "</tool_call>".len()..];
+    }
+    cleaned.push_str(rest);
+    if !parsed.is_empty() {
+        *content = cleaned.trim().to_string();
+        out_tools.extend(parsed);
+    }
+}
+
 pub fn is_kitsune_model(model_id: &str) -> bool {
     model_id.trim().eq_ignore_ascii_case("kitsune")
 }
@@ -1057,7 +1123,7 @@ fn apply_studio_reasoning_params(
         } else {
             json!(eff)
         };
-        if opts.disable_thinking {
+        if opts.disable_thinking || eff == "low" {
             body["chat_template_kwargs"] = json!({
                 "enable_thinking": false,
                 "clear_thinking": true
@@ -1827,9 +1893,52 @@ where
                 format!("{}/chat/completions", effective_base_url.trim_end_matches('/'))
             };
 
-            let oai_msgs: Vec<Value> = messages
+            let effective_max_tokens = if is_dolphin_uncensored_model(&effective_model_id) {
+                max_tokens.min(8_192)
+            } else {
+                max_tokens
+            };
+            let model_disallows_tools = is_dolphin_uncensored_model(&effective_model_id)
+                || db.conn
+                    .lock()
+                    .ok()
+                    .and_then(|c| {
+                        c.query_row(
+                            "SELECT metadata_json FROM model_catalog_cache WHERE provider_id = ?1 AND model_id = ?2 LIMIT 1",
+                            params![provider_id, model_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                    })
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| v.get("supports_tools").and_then(|x| x.as_bool()))
+                    == Some(false);
+
+            let mut oai_msgs: Vec<Value> = messages
                 .iter()
                 .map(|m| {
+                    if model_disallows_tools {
+                        if m.role == "tool" {
+                            return json!({
+                                "role": "user",
+                                "content": format!("[Tool Result]: {}", m.content)
+                            });
+                        }
+                        if m.role == "assistant" {
+                            let mut combined = m.content.clone();
+                            if let Some(tcs) = &m.tool_calls {
+                                for t in tcs {
+                                    let line = format!(
+                                        "\n<tool_call>{{\"name\":{},\"arguments\":{}}}</tool_call>",
+                                        json!(t.name),
+                                        if t.arguments_json.trim().is_empty() { "{}" } else { &t.arguments_json }
+                                    );
+                                    combined.push_str(&line);
+                                }
+                            }
+                            return json!({ "role": "assistant", "content": combined.trim() });
+                        }
+                    }
                     let content_val = if let Some(parts) = &m.content_parts {
                         json!(parts)
                     } else {
@@ -1858,26 +1967,16 @@ where
                 })
                 .collect();
 
-            let effective_max_tokens = if is_dolphin_uncensored_model(&effective_model_id) {
-                max_tokens.min(8_192)
-            } else {
-                max_tokens
-            };
-            let model_disallows_tools = is_dolphin_uncensored_model(&effective_model_id)
-                || db.conn
-                    .lock()
-                    .ok()
-                    .and_then(|c| {
-                        c.query_row(
-                            "SELECT metadata_json FROM model_catalog_cache WHERE provider_id = ?1 AND model_id = ?2 LIMIT 1",
-                            params![provider_id, model_id],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .ok()
-                    })
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .and_then(|v| v.get("supports_tools").and_then(|x| x.as_bool()))
-                    == Some(false);
+            if model_disallows_tools && !tools.is_empty() {
+                let react_guide = build_react_tools_instruction(tools);
+                if let Some(first_sys) = oai_msgs.iter_mut().find(|v| v.get("role").and_then(|r| r.as_str()) == Some("system")) {
+                    if let Some(cur) = first_sys.get("content").and_then(|c| c.as_str()).map(String::from) {
+                        first_sys["content"] = json!(format!("{cur}\n\n{react_guide}"));
+                    }
+                } else {
+                    oai_msgs.insert(0, json!({ "role": "system", "content": react_guide }));
+                }
+            }
 
             let mut body = json!({
                 "model": effective_model_id,
@@ -2078,6 +2177,9 @@ where
                         out_tools.push(ToolCallSpec { id, name, arguments_json: args });
                     }
                 }
+                if out_tools.is_empty() && model_disallows_tools {
+                    extract_react_tool_calls(&mut content, &mut out_tools);
+                }
                 let usage = v.get("usage").map(|u| ProviderUsageRecord {
                     prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
                     completion_tokens: u.get("completion_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -2195,7 +2297,7 @@ where
                 }
             }
 
-            let out_tools = tool_acc
+            let mut out_tools: Vec<ToolCallSpec> = tool_acc
                 .into_iter()
                 .map(|(idx, (id, name, args))| ToolCallSpec {
                     id: if id.is_empty() { format!("call_{idx}") } else { id },
@@ -2203,6 +2305,9 @@ where
                     arguments_json: if args.is_empty() { "{}".into() } else { args },
                 })
                 .collect();
+            if out_tools.is_empty() && model_disallows_tools {
+                extract_react_tool_calls(&mut content, &mut out_tools);
+            }
 
             Ok(CompletionResult {
                 content,
@@ -2360,5 +2465,13 @@ mod tests {
             &CompletionRequestOptions { reasoning_effort: Some("high"), disable_thinking: false },
         );
         assert!(dolphin_body.get("reasoning_effort").is_none());
+
+        let mut react_content = String::from("Opening app now:\n<tool_call>{\"name\":\"computer_use\",\"arguments\":{\"action\":\"launch_app\",\"app\":\"telegram\"}}</tool_call>");
+        let mut react_tools = Vec::new();
+        extract_react_tool_calls(&mut react_content, &mut react_tools);
+        assert_eq!(react_tools.len(), 1);
+        assert_eq!(react_tools[0].name, "computer_use");
+        assert!(react_tools[0].arguments_json.contains("telegram"));
+        assert_eq!(react_content, "Opening app now:");
     }
 }

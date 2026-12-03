@@ -4054,17 +4054,17 @@ mod win32_desktop {
                 None,
             );
             if action != "move_cursor" {
-                std::thread::sleep(Duration::from_millis(45));
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
 
         send_real_mouse_move_and_action(screen_x, screen_y, action, 0, false)?;
         if action == "type_text" && !text.is_empty() {
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(12));
             send_unicode_text_via_sendinput(text, false)?;
         }
         if action != "move_cursor" {
-            std::thread::sleep(Duration::from_millis(35));
+            std::thread::sleep(Duration::from_millis(20));
         }
 
         let (mx, my, mw, mh, mscale) = get_monitor_for_hwnd(hwnd);
