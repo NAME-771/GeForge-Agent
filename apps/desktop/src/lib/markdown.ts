@@ -325,7 +325,6 @@ md.renderer.rules.image = (tokens: any, idx: any, options: any, env: any, self: 
     return md.utils.escapeHtml(alt || '[blocked unsafe image]');
   }
   tok.attrs![srcIdx][1] = resolved;
-  tok.attrSet('loading', 'lazy');
   tok.attrSet('class', 'generated-chat-image');
   return defaultImageRule(tokens, idx, options, env, self);
 };

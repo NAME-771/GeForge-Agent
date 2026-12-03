@@ -312,13 +312,17 @@ pub fn extract_react_tool_calls(content: &mut String, out_tools: &mut Vec<ToolCa
     while let Some(start) = rest.find("<tool_call>") {
         cleaned.push_str(&rest[..start]);
         let after_open = &rest[start + "<tool_call>".len()..];
-        let Some(end_rel) = after_open.find("</tool_call>") else {
+        let (raw_inner, next_rest) = if let Some(end_rel) = after_open.find("</tool_call>") {
+            (&after_open[..end_rel], &after_open[end_rel + "</tool_call>".len()..])
+        } else if let Some(open_brace) = after_open.find('{') {
+            (&after_open[open_brace..], "")
+        } else {
             cleaned.push_str(&rest[start..]);
             rest = "";
             break;
         };
-        let raw_json = after_open[..end_rel].trim();
-        let raw_json = raw_json
+        let raw_json = raw_inner
+            .trim()
             .trim_start_matches("```json")
             .trim_start_matches("```")
             .trim_end_matches("```")
@@ -339,7 +343,7 @@ pub fn extract_react_tool_calls(content: &mut String, out_tools: &mut Vec<ToolCa
                 idx += 1;
             }
         }
-        rest = &after_open[end_rel + "</tool_call>".len()..];
+        rest = next_rest;
     }
     cleaned.push_str(rest);
     if !parsed.is_empty() {
@@ -2379,6 +2383,68 @@ fn decode_image_data_url_or_b64(raw: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(payload).ok()
 }
 
+pub fn prompt_needs_english_image_translation(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if !trimmed.is_ascii() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "ko'k", "ko‘k", "kiber", "mushuk", "kuchuk", "rasm", "surat", "chiz", "bolacha",
+        "chaqaloq", "qumda", "yotgan", "o'tirgan", "qilib", "berchi", "menga", "yarat",
+        "yasab", "qizil", "yashil", "sariq", "qora", "tog'", "dengiz", "quyosh", "mashina",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+async fn normalize_image_prompt_for_generation(db: &Database, prompt: &str, force_rephrase: bool) -> String {
+    let fallback = prompt.replace("ko'k", "blue").replace("ko‘k", "blue");
+    if !force_rephrase && !prompt_needs_english_image_translation(prompt) {
+        return fallback;
+    }
+    let msgs = vec![
+        ChatMessagePayload {
+            role: "system".into(),
+            content: "Translate and expand the user's visual request into ONE clear, vivid English image-generation prompt (20-45 words describing subject, setting, lighting, composition, and style). Avoid slang/ambiguity. Output ONLY the English prompt text, nothing else.".into(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+        ChatMessagePayload {
+            role: "user".into(),
+            content: prompt.chars().take(600).collect(),
+            reasoning_content: None,
+            content_parts: None,
+            tool_call_id: None,
+            tool_calls: None,
+        },
+    ];
+    if let Ok(res) = chat_completion_stream_with_options(
+        db,
+        "gemini_studio",
+        "gemini-4-hydrogen",
+        &msgs,
+        &[],
+        160,
+        Some(0.3),
+        CompletionRequestOptions {
+            reasoning_effort: Some("low"),
+            disable_thinking: true,
+        },
+        |_| {},
+    )
+    .await
+    {
+        let translated = res.content.trim().trim_matches('"').trim().to_string();
+        if !translated.is_empty() && translated.len() >= 6 {
+            return translated;
+        }
+    }
+    fallback
+}
+
 pub async fn generate_image_with_fallback(
     db: &Database,
     prompt: &str,
@@ -2390,7 +2456,8 @@ pub async fn generate_image_with_fallback(
     if trimmed.is_empty() {
         return Err(anyhow!("Image generation prompt cannot be empty"));
     }
-    let clipped_prompt: String = trimmed.chars().take(2000).collect();
+    let normalized = normalize_image_prompt_for_generation(db, trimmed, false).await;
+    let mut clipped_prompt: String = normalized.chars().take(2000).collect();
     let (w, h) = resolve_image_dimensions(aspect_ratio, width, height);
 
     let client = reqwest::Client::builder()
@@ -2401,59 +2468,82 @@ pub async fn generate_image_with_fallback(
 
     // 1. Primary: GeForge 4 Studio / NVIDIA GenAI FLUX.1-schnell (works across all 5 active models)
     if let Ok(Some(nim_key)) = load_provider_key(db, "gemini_studio") {
-        let resp = client
-            .post("https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell")
-            .bearer_auth(&nim_key)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .json(&json!({
-                "prompt": clipped_prompt,
-                "width": w,
-                "height": h,
-                "steps": 4
-            }))
-            .send()
-            .await;
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                if let Ok(val) = r.json::<Value>().await {
-                    if let Some(b64) = val
-                        .get("artifacts")
-                        .and_then(|a| a.get(0))
-                        .and_then(|item| item.get("base64"))
-                        .and_then(|s| s.as_str())
-                    {
-                        if let Some(bytes) = decode_image_data_url_or_b64(b64) {
-                            let (mime_type, ext) = detect_image_mime(&bytes);
-                            return Ok(GeneratedImageResult {
-                                bytes,
-                                mime_type,
-                                ext,
-                                width: w,
-                                height: h,
-                                model_used: "flux.1-schnell".to_string(),
-                                provider_used: "gemini_studio".to_string(),
-                            });
+        for attempt in 0..2 {
+            let resp = client
+                .post("https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell")
+                .bearer_auth(&nim_key)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .json(&json!({
+                    "prompt": clipped_prompt,
+                    "width": w,
+                    "height": h,
+                    "steps": 4
+                }))
+                .send()
+                .await;
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(val) = r.json::<Value>().await {
+                        let finish_reason = val
+                            .get("artifacts")
+                            .and_then(|a| a.get(0))
+                            .and_then(|item| item.get("finishReason"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("SUCCESS");
+                        if finish_reason.eq_ignore_ascii_case("CONTENT_FILTERED")
+                            || finish_reason.eq_ignore_ascii_case("ERROR")
+                        {
+                            if attempt == 0 {
+                                let rephrased = normalize_image_prompt_for_generation(db, trimmed, true).await;
+                                if rephrased != clipped_prompt {
+                                    clipped_prompt = rephrased.chars().take(2000).collect();
+                                    continue;
+                                }
+                            }
+                            errors.push(format!("flux.1-schnell rejected prompt ({finish_reason})"));
+                        } else if let Some(b64) = val
+                            .get("artifacts")
+                            .and_then(|a| a.get(0))
+                            .and_then(|item| item.get("base64"))
+                            .and_then(|s| s.as_str())
+                        {
+                            if let Some(bytes) = decode_image_data_url_or_b64(b64) {
+                                if bytes.len() >= 10_000 {
+                                    let (mime_type, ext) = detect_image_mime(&bytes);
+                                    return Ok(GeneratedImageResult {
+                                        bytes,
+                                        mime_type,
+                                        ext,
+                                        width: w,
+                                        height: h,
+                                        model_used: "flux.1-schnell".to_string(),
+                                        provider_used: "gemini_studio".to_string(),
+                                    });
+                                }
+                            }
+                        } else {
+                            errors.push("flux.1-schnell returned no image payload".into());
                         }
+                    } else {
+                        errors.push("flux.1-schnell returned invalid JSON".into());
                     }
-                    errors.push("flux.1-schnell returned no image payload".into());
-                } else {
-                    errors.push("flux.1-schnell returned invalid JSON".into());
+                }
+                Ok(r) => {
+                    let st = r.status();
+                    let txt = r.text().await.unwrap_or_default();
+                    errors.push(format!(
+                        "flux.1-schnell ({st}): {}",
+                        sanitize_studio_error(&extract_cloud_error_message(&txt))
+                    ));
+                }
+                Err(e) => {
+                    errors.push(format!(
+                        "flux.1-schnell network error: {}",
+                        sanitize_studio_error(&e.to_string())
+                    ));
                 }
             }
-            Ok(r) => {
-                let st = r.status();
-                let txt = r.text().await.unwrap_or_default();
-                errors.push(format!(
-                    "flux.1-schnell ({st}): {}",
-                    sanitize_studio_error(&extract_cloud_error_message(&txt))
-                ));
-            }
-            Err(e) => {
-                errors.push(format!(
-                    "flux.1-schnell network error: {}",
-                    sanitize_studio_error(&e.to_string())
-                ));
-            }
+            break;
         }
     }
 
@@ -2756,5 +2846,7 @@ mod tests {
         assert_eq!(resolve_image_dimensions(None, None, None), (1024, 1024));
         assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), ("image/jpeg".to_string(), "jpg"));
         assert_eq!(detect_image_mime(&[0x89, 0x50, 0x4E, 0x47, 0x0D]), ("image/png".to_string(), "png"));
+        assert!(prompt_needs_english_image_translation("ko'k kiber mushuk rasmini chizib ber"));
+        assert!(!prompt_needs_english_image_translation("A glowing blue cybernetic cat, studio lighting"));
     }
 }

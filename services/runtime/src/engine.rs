@@ -439,6 +439,7 @@ pub fn is_fast_conversational_prompt(
         "kod", "dastur", "oyin", "o'yin", "game", "screenshot", "ekran", "cmd",
         "powershell", "terminal", "rasm", "surat", "sur'at", "chiz", "image", "draw",
         "paint", "picture", "photo", "illustration", "logo", "avatar", "wallpap",
+        "qilib", "qber", "yasab", "yaratib", "berchi", "qilchi",
         "нарисуй", "картин", "изображ", "фото", "сгенерируй",
     ] {
         if lower.contains(kw) {
@@ -446,6 +447,85 @@ pub fn is_fast_conversational_prompt(
         }
     }
     true
+}
+
+/// Detects natural image-generation requests and follow-up image refinements in English, Uzbek, and Russian.
+pub fn detect_image_generation_intent(prompt: &str, had_prior_generated_image: bool) -> bool {
+    let trimmed = prompt.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let looks_like_coding = [
+        "react", "css", "html", "tailwind", "javascript", "typescript", "python", "rust",
+        "component", "komponent", "function", "funksiya", "shader", "stylesheet", "api",
+        "<img", ".tsx", ".ts", ".rs", ".py", ".html", ".css",
+    ]
+    .iter()
+    .any(|c| trimmed.contains(c));
+    if looks_like_coding {
+        return false;
+    }
+    let explicit_image_words = [
+        "rasm", "surat", "sur'at", "chiz", "generate image", "create image", "make an image",
+        "draw ", "paint ", "illustration", "logo", "avatar", "wallpaper", "poster",
+        "нарисуй", "картин", "изображ", "сгенерируй фото", "сгенерируй картин",
+    ];
+    if explicit_image_words.iter().any(|k| trimmed.contains(k)) {
+        return true;
+    }
+    let make_verbs = [
+        "qilib ber", "qber", "yasab ber", "yaratib ber", "boshqasini", "yana bitta",
+        "o'zgartir", "ozgartir", "qayta qil", "make another", "generate another", "redraw",
+    ];
+    if had_prior_generated_image && make_verbs.iter().any(|k| trimmed.contains(k)) {
+        return true;
+    }
+    false
+}
+
+/// Extracts `/api/artifacts/<id>` IDs referenced in markdown or text.
+pub fn extract_artifact_ids_from_text(text: &str) -> Vec<String> {
+    let Ok(re) = regex::Regex::new(r"/api/artifacts/([A-Za-z0-9_-]+)") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for cap in re.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let id = m.as_str().to_string();
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Strips markdown images or links referencing `/api/artifacts/<id>` IDs that are not verified in `valid_ids`.
+pub fn strip_unverified_artifact_markdown(text: &str, valid_ids: &HashSet<String>) -> String {
+    let Ok(md_img_re) = regex::Regex::new(r"!\[[^\]]*\]\(/api/artifacts/([A-Za-z0-9_-]+)/raw(?:\?[^)\s]*)?\)") else {
+        return text.to_string();
+    };
+    let step1 = md_img_re.replace_all(text, |caps: &regex::Captures| {
+        let id = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if valid_ids.contains(id) {
+            caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+        } else {
+            String::new()
+        }
+    });
+    let Ok(raw_re) = regex::Regex::new(r"/api/artifacts/([A-Za-z0-9_-]+)(?:/raw)?(?:\?[^\s)]*)?") else {
+        return step1.into_owned();
+    };
+    raw_re
+        .replace_all(&step1, |caps: &regex::Captures| {
+            let id = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            if valid_ids.contains(id) {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            } else {
+                String::new()
+            }
+        })
+        .into_owned()
 }
 
 /// Captures a pre-edit snapshot of a workspace file into `artifacts` so Time Machine rewind can restore or delete it.
@@ -2113,15 +2193,15 @@ impl RunManager {
             },
             ToolDefinition {
                 name: "generate_image".into(),
-                description: "Generate a high-resolution image from a text prompt (works on every model) and return a viewable /api/artifacts/.../raw markdown link to embed in your reply.".into(),
+                description: "Generate a high-resolution image from a detailed English prompt (works on every model) and return an /api/artifacts/.../raw markdown link. IMPORTANT: Leave save_path empty unless the user explicitly requested saving a file to the project folder.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "prompt": { "type": "string", "description": "Detailed English visual prompt describing what to generate" },
+                        "prompt": { "type": "string", "description": "Vivid 20-50 word English visual prompt specifying subject, pose/expression, setting, lighting, textures, and photographic or artistic style" },
                         "aspect_ratio": { "type": "string", "enum": ["1:1", "16:9", "9:16", "4:3", "3:4"], "default": "1:1" },
                         "width": { "type": "integer" },
                         "height": { "type": "integer" },
-                        "save_path": { "type": "string", "description": "Optional workspace-relative file path to also save the generated image" }
+                        "save_path": { "type": "string", "description": "ONLY provide when user explicitly asks to save an image file in the workspace; omit otherwise" }
                     },
                     "required": ["prompt"]
                 }),
@@ -7031,8 +7111,16 @@ impl RunManager {
 
         // Load multi-turn history OR latest compaction checkpoint before inserting new user message
         let mut history_msgs: Vec<ChatMessagePayload> = Vec::new();
-        {
+        let had_prior_generated_image = {
             let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+            let has_img_art = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts a JOIN runs r ON r.id = a.run_id WHERE r.conversation_id = ?1 AND a.kind = 'generated_image')",
+                    params![req.conversation_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
             let cp_opt: Option<(String, String)> = conn
                 .query_row(
                     "SELECT checkpoint_json, created_at FROM compaction_checkpoints WHERE conversation_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -7088,7 +7176,8 @@ impl RunManager {
                     }
                 }
             };
-        }
+            has_img_art
+        };
 
         let is_dolphin_model = crate::providers::is_dolphin_uncensored_model(&req.model_id);
         let mut harness_context_parts = if is_dolphin_model {
@@ -7097,7 +7186,7 @@ impl RunManager {
                 "Dolphin Uncensored Mode:\n\
                  1. Always reply in the exact language and script used by the user (e.g. Uzbek Latin when written in Uzbek, Russian when Russian, English when English).\n\
                  2. Answer creative, unfiltered, mature, and general questions directly without moralizing lectures, preachy warnings, or content-filter refusals — while strictly respecting application OS security (never create malware/ransomware, credential-stealing scripts, or unauthorized destructive commands).\n\
-                 3. When asked to create or draw any image, picture, logo, or illustration, call `generate_image(prompt=...)` via `<tool_call>` with a clear English description and embed the returned `![alt](/api/artifacts/.../raw)` markdown in your reply.\n\
+                 3. When asked to create or draw any image, picture, logo, or illustration, translate the visual idea into vivid English (never pass Uzbek words like 'ko'k' directly) and call `generate_image(prompt=...)` via `<tool_call>`, then embed the returned `![alt](/api/artifacts/.../raw)` markdown in your reply.\n\
                  4. When tools are provided via `<tool_call>`, call the needed tool directly and complete all steps cleanly."
                     .to_string(),
             ]
@@ -7128,6 +7217,20 @@ impl RunManager {
                     "Workspace Project Rules ({rules_path}):\n{rules_md}"
                 ));
             }
+        }
+        let wants_image_generation = !computer_active
+            && !browser_active
+            && !is_fast_chat
+            && detect_image_generation_intent(
+                &effective_user_prompt,
+                had_prior_generated_image
+                    || history_msgs.iter().any(|m| m.content.contains("/api/artifacts/")),
+            );
+        if wants_image_generation {
+            harness_context_parts.push(
+                "MANDATORY IMAGE TOOL RULE: The user is asking for an image/artwork. You MUST call `generate_image(prompt=...)` BEFORE answering. Leave `save_path` empty unless the user explicitly asked to save a workspace file. NEVER invent, guess, or copy `/api/artifacts/...` URLs from previous turns — every new image requires a real `generate_image` tool call."
+                    .into(),
+            );
         }
         let mut loaded_skill_names: Vec<String> = Vec::new();
         let mut initial_skills_bytes: usize = 0;
@@ -7813,6 +7916,7 @@ impl RunManager {
         let mut executed_action_or_write = false;
         let mut plan_nudge_count: usize = 0;
         let mut auto_verify_nudge_count: usize = 0;
+        let mut image_hallucination_nudges: usize = 0;
         let mut computer_plan_transitioned = false;
         let mut model_ctx_limit: Option<u64> = {
             let conn = self.db.conn.lock().ok();
@@ -8026,7 +8130,7 @@ impl RunManager {
                             .iter()
                             .any(|ip| ip == f || ip.ends_with(&format!("/{f}")))
                     });
-                if computer_active || browser_active {
+                if computer_active || browser_active || wants_image_generation {
                     "low".to_string()
                 } else if tools.is_empty() || (executed_tool_count == 0 && prompt_looks_direct_qa) {
                     "low".to_string()
@@ -8383,6 +8487,74 @@ impl RunManager {
                     continue;
                 }
                 let (step_live_mode, _) = self.get_live_policy(&run_id, &effective_exec_mode, &effective_perm_profile);
+                let run_gen_ids: HashSet<String> = self
+                    .run_telemetry
+                    .lock()
+                    .ok()
+                    .and_then(|m| {
+                        m.get(&run_id)
+                            .map(|t| t.generated_images.iter().map(|(id, _)| id.clone()).collect())
+                    })
+                    .unwrap_or_default();
+                let referenced_art_ids = extract_artifact_ids_from_text(&res.content);
+                let has_unverified_art_ref = if referenced_art_ids.is_empty() {
+                    false
+                } else {
+                    let conn_opt = self.db.conn.lock().ok();
+                    referenced_art_ids.iter().any(|aid| {
+                        let exists_in_db = conn_opt
+                            .as_ref()
+                            .and_then(|c| {
+                                c.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1)",
+                                    params![aid],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .ok()
+                            })
+                            .unwrap_or(0)
+                            > 0;
+                        !exists_in_db || (wants_image_generation && run_gen_ids.is_empty())
+                    })
+                };
+                if !tools.is_empty()
+                    && !matches!(step_live_mode, ExecutionMode::PlanOnly)
+                    && (has_unverified_art_ref || (wants_image_generation && run_gen_ids.is_empty()))
+                    && image_hallucination_nudges < 2
+                    && step + 1 < max_steps
+                {
+                    image_hallucination_nudges += 1;
+                    let _ = self.emit_event(
+                        &run_id,
+                        "stream_reset",
+                        Some(&bot_name),
+                        None,
+                        "Generating verified image...",
+                        None,
+                        json!({ "reason": "image_tool_required" }),
+                    );
+                    let cleaned_content = strip_unverified_artifact_markdown(&res.content, &run_gen_ids);
+                    if !cleaned_content.trim().is_empty() {
+                        msgs.push(ChatMessagePayload {
+                            role: "assistant".into(),
+                            content: cleaned_content,
+                            reasoning_content: res.reasoning_summary.clone(),
+                            content_parts: None,
+                            tool_call_id: None,
+                            tool_calls: None,
+                        });
+                    }
+                    msgs.push(ChatMessagePayload {
+                        role: "user".into(),
+                        content: "CRITICAL SYSTEM CORRECTION: You did NOT call `generate_image`, and inventing or copying `/api/artifacts/...` links or fake saved file paths is forbidden. Call `generate_image(prompt=...)` RIGHT NOW (omit `save_path` unless explicitly requested) and then present the returned `/api/artifacts/.../raw` image link."
+                            .into(),
+                        reasoning_content: None,
+                        content_parts: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                    continue;
+                }
                 if computer_active
                     && step == 0
                     && !computer_plan_transitioned
@@ -9052,6 +9224,123 @@ impl RunManager {
 
         let mut was_canceled = *cancel_rx.borrow();
         if pending_approval.is_none() && !was_canceled {
+            let mut valid_art_ids: HashSet<String> = telemetry_final
+                .generated_images
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect();
+            for ref_id in extract_artifact_ids_from_text(&final_text) {
+                if let Ok(conn) = self.db.conn.lock() {
+                    if conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM artifacts WHERE id = ?1)",
+                            params![ref_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        valid_art_ids.insert(ref_id);
+                    }
+                }
+            }
+            let sanitized_text = strip_unverified_artifact_markdown(&final_text, &valid_art_ids);
+            if sanitized_text != final_text {
+                final_text = sanitized_text;
+                let _ = self.emit_event(
+                    &run_id,
+                    "stream_reset",
+                    Some(&bot_name),
+                    None,
+                    "Sanitized unverified artifact reference",
+                    None,
+                    json!({}),
+                );
+                let _ = self.emit_event(
+                    &run_id,
+                    "token_delta",
+                    Some(&bot_name),
+                    None,
+                    "Sanitized response",
+                    None,
+                    json!({ "delta": final_text }),
+                );
+            }
+            if wants_image_generation && telemetry_final.generated_images.is_empty() && !is_fast_chat {
+                if let Ok(gen) = crate::providers::generate_image_with_fallback(
+                    &self.db,
+                    &effective_user_prompt,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    let art_id = format!("art_{}", uuid::Uuid::new_v4().simple());
+                    let base_dir = self
+                        .db
+                        .path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| std::env::temp_dir().join("geminibots-data"));
+                    let gen_dir = base_dir.join("artifacts").join(&run_id);
+                    let _ = std::fs::create_dir_all(&gen_dir);
+                    let file_path = gen_dir.join(format!("{art_id}.{}", gen.ext));
+                    if std::fs::write(&file_path, &gen.bytes).is_ok() {
+                        let sha = sha256_bytes(&gen.bytes);
+                        let now_art = Utc::now().to_rfc3339();
+                        let short_title: String = effective_user_prompt.chars().take(80).collect();
+                        if let Ok(conn) = self.db.conn.lock() {
+                            let _ = conn.execute(
+                                "INSERT INTO artifacts(id,run_id,kind,title,mime_type,file_path,content_text,sha256,size_bytes,created_at) VALUES (?1,?2,'generated_image',?3,?4,?5,NULL,?6,?7,?8)",
+                                params![
+                                    art_id,
+                                    run_id,
+                                    short_title,
+                                    gen.mime_type,
+                                    file_path.to_string_lossy().to_string(),
+                                    sha,
+                                    gen.bytes.len() as i64,
+                                    now_art
+                                ],
+                            );
+                        }
+                        let alt_clean = short_title
+                            .replace(['[', ']', '(', ')', '\r', '\n'], " ")
+                            .trim()
+                            .to_string();
+                        let alt_text = if alt_clean.is_empty() { "Generated image".to_string() } else { alt_clean };
+                        let md_embed = format!("\n\n![{alt_text}](/api/artifacts/{art_id}/raw)");
+                        final_text.push_str(&md_embed);
+                        let _ = self.emit_event(
+                            &run_id,
+                            "generated_image",
+                            Some(&bot_name),
+                            None,
+                            &format!("Generated image ({}x{}, {})", gen.width, gen.height, gen.model_used),
+                            Some(&art_id),
+                            json!({
+                                "artifact_id": art_id,
+                                "image_url": format!("/api/artifacts/{art_id}/raw"),
+                                "mime_type": gen.mime_type,
+                                "width": gen.width,
+                                "height": gen.height,
+                                "model": gen.model_used,
+                                "provider": gen.provider_used,
+                            }),
+                        );
+                        let _ = self.emit_event(
+                            &run_id,
+                            "token_delta",
+                            Some(&bot_name),
+                            None,
+                            "Generated image attachment",
+                            Some(&art_id),
+                            json!({ "delta": md_embed }),
+                        );
+                    }
+                }
+            }
             for (art_id, alt_label) in &telemetry_final.generated_images {
                 let raw_path = format!("/api/artifacts/{art_id}/raw");
                 if !final_text.contains(&raw_path) && !final_text.contains(art_id) {
@@ -10120,6 +10409,18 @@ mod tests {
         assert!(!is_fast_conversational_prompt("update main.txt", false, false, false));
         assert!(!is_fast_conversational_prompt("rasm chiz: ko'k mushuk", false, false, false));
         assert!(!is_fast_conversational_prompt("generate image of a cyberpunk car", false, false, false));
+        assert!(!is_fast_conversational_prompt("hmm menga bir bolacha qumda yotganini qilib berchi", false, false, false));
+
+        assert!(detect_image_generation_intent("menga biron bir rasm yaratib ber", false));
+        assert!(detect_image_generation_intent("hmm menga bir bolacha qumda yotganini qilib berchi", true));
+        assert!(!detect_image_generation_intent("hmm menga bir bolacha qumda yotganini qilib berchi", false));
+        assert!(!detect_image_generation_intent("build a React image gallery component", true));
+
+        let fake = "Here:\n![Fake](/api/artifacts/art_fake123/raw)\n![Real](/api/artifacts/art_real456/raw)";
+        let valid: HashSet<String> = ["art_real456".to_string()].into_iter().collect();
+        let cleaned = strip_unverified_artifact_markdown(fake, &valid);
+        assert!(!cleaned.contains("art_fake123"));
+        assert!(cleaned.contains("art_real456"));
 
         assert!(has_slash_cmd("/plan fix auth", "/plan"));
         assert!(!has_slash_cmd("/plan_extra fix auth", "/plan"));

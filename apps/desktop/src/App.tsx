@@ -2174,6 +2174,11 @@ export function App() {
         setMessagesForConv(targetConvId, (prev) =>
           prev.map((m) => (m.id === streamMsgId ? { ...m, content: m.content + delta, streaming: true } : m)),
         );
+      } else if (ev.kind === 'stream_reset') {
+        if (isReplayedText) return;
+        setMessagesForConv(targetConvId, (prev) =>
+          prev.map((m) => (m.id === streamMsgId ? { ...m, content: '', streaming: true } : m)),
+        );
       } else if (ev.kind === 'reasoning_delta') {
         if (isReplayedText) return;
         const delta = String(ev.payload?.delta || '');
