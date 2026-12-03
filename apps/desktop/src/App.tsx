@@ -5789,12 +5789,17 @@ export function App() {
                                   />
                                 )}
                                 {m.content && (
-                                  <div
-                                    className="reading-prose"
-                                    dangerouslySetInnerHTML={{
-                                      __html: renderSafeMarkdown(m.content, Boolean(m.streaming), botNamesList),
-                                    }}
-                                  />
+                                    <div
+                                      className="reading-prose"
+                                      dangerouslySetInnerHTML={{
+                                        __html: renderSafeMarkdown(
+                                          m.content,
+                                          Boolean(m.streaming),
+                                          botNamesList,
+                                          (u) => (client ? client.getArtifactRawUrl(u) : u),
+                                        ),
+                                      }}
+                                    />
                                 )}
                                 {m.folder_tree && (
                                   <FolderTreeViewer

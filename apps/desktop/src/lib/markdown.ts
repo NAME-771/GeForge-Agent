@@ -305,6 +305,31 @@ md.renderer.rules.link_open = (tokens: any, idx: any, options: any, env: any, se
   return defaultLinkOpen(tokens, idx, options, env, self);
 };
 
+const SAFE_ARTIFACT_IMG_RE = /^(?:\/api\/artifacts\/[A-Za-z0-9_-]+\/raw(?:\?[^#\s]*)?|https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/artifacts\/[A-Za-z0-9_-]+\/raw(?:\?[^#\s]*)?|data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+)$/i;
+
+const defaultImageRule =
+  md.renderer.rules.image ||
+  ((tokens: any, idx: any, options: any, _env: any, self: any) => self.renderToken(tokens, idx, options));
+
+md.renderer.rules.image = (tokens: any, idx: any, options: any, env: any, self: any) => {
+  const tok = tokens[idx];
+  const srcIdx = tok.attrIndex('src');
+  const rawSrc = srcIdx >= 0 ? String(tok.attrs?.[srcIdx]?.[1] || '').trim() : '';
+  const alt = tok.content || '';
+  if (!SAFE_ARTIFACT_IMG_RE.test(rawSrc)) {
+    return md.utils.escapeHtml(alt || '[blocked unsafe image]');
+  }
+  const resolver = typeof env?.resolveArtifactUrl === 'function' ? env.resolveArtifactUrl : null;
+  const resolved = rawSrc.startsWith('/api/') && resolver ? String(resolver(rawSrc) || rawSrc) : rawSrc;
+  if (!SAFE_ARTIFACT_IMG_RE.test(resolved)) {
+    return md.utils.escapeHtml(alt || '[blocked unsafe image]');
+  }
+  tok.attrs![srcIdx][1] = resolved;
+  tok.attrSet('loading', 'lazy');
+  tok.attrSet('class', 'generated-chat-image');
+  return defaultImageRule(tokens, idx, options, env, self);
+};
+
 /**
  * Balances unclosed fenced code blocks or dangling bold markers during token streaming
  * so streaming renders smoothly and matches the final single-pass render without visual jumps.
@@ -332,9 +357,10 @@ export function renderSafeMarkdown(
   raw: string,
   isStreaming = false,
   knownBotNames: string[] = [],
+  resolveArtifactUrl?: (rawUrl: string) => string,
 ): string {
   const stabilized = stabilizeStreamingMarkdown(raw, isStreaming);
-  const rendered = md.render(stabilized, { knownBotNames });
+  const rendered = md.render(stabilized, { knownBotNames, resolveArtifactUrl });
   if (typeof window !== 'undefined' && typeof DOMPurify?.sanitize === 'function') {
     return DOMPurify.sanitize(rendered, {
       ALLOWED_TAGS: [
@@ -342,9 +368,9 @@ export function renderSafeMarkdown(
         'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
         'ul', 'ol', 'li', 'input',
         'table', 'thead', 'tbody', 'tr', 'th', 'td',
-        'a', 'hr', 'span',
+        'a', 'img', 'hr', 'span',
       ],
-      ALLOWED_ATTR: ['href', 'target', 'rel', 'class', 'type', 'checked', 'disabled', 'data-lang'],
+      ALLOWED_ATTR: ['href', 'target', 'rel', 'class', 'type', 'checked', 'disabled', 'data-lang', 'src', 'alt', 'title', 'loading'],
       FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'button', 'textarea', 'select'],
     });
   }

@@ -289,7 +289,7 @@ fn build_react_tools_instruction(tools: &[ToolDefinition]) -> String {
     lines.push("Emit one or more XML blocks with valid JSON inside:".to_string());
     lines.push("<tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>".to_string());
     lines.push("Available tools:".to_string());
-    for t in tools.iter().take(18) {
+    for t in tools.iter().take(36) {
         let props = t
             .parameters
             .get("properties")
@@ -2321,6 +2321,280 @@ where
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct GeneratedImageResult {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub ext: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub model_used: String,
+    pub provider_used: String,
+}
+
+const FLUX_ALLOWED_DIMS: &[u32] = &[768, 832, 896, 960, 1024, 1088, 1152, 1216, 1280, 1344];
+
+pub fn snap_flux_dimension(val: u32) -> u32 {
+    *FLUX_ALLOWED_DIMS
+        .iter()
+        .min_by_key(|&&cand| cand.abs_diff(val))
+        .unwrap_or(&1024)
+}
+
+pub fn resolve_image_dimensions(aspect_ratio: Option<&str>, width: Option<u32>, height: Option<u32>) -> (u32, u32) {
+    if let (Some(w), Some(h)) = (width, height) {
+        return (snap_flux_dimension(w), snap_flux_dimension(h));
+    }
+    match aspect_ratio.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("16:9") | Some("landscape") | Some("wide") => (1280, 768),
+        Some("9:16") | Some("portrait") | Some("tall") | Some("vertical") => (768, 1280),
+        Some("4:3") => (1152, 896),
+        Some("3:4") => (896, 1152),
+        _ => (
+            snap_flux_dimension(width.unwrap_or(1024)),
+            snap_flux_dimension(height.unwrap_or(1024)),
+        ),
+    }
+}
+
+pub fn detect_image_mime(bytes: &[u8]) -> (String, &'static str) {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        ("image/png".to_string(), "png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("image/jpeg".to_string(), "jpg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("image/webp".to_string(), "webp")
+    } else {
+        ("image/jpeg".to_string(), "jpg")
+    }
+}
+
+fn decode_image_data_url_or_b64(raw: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let payload = raw
+        .trim()
+        .split_once(";base64,")
+        .map(|(_, b)| b.trim())
+        .unwrap_or_else(|| raw.trim());
+    base64::engine::general_purpose::STANDARD.decode(payload).ok()
+}
+
+pub async fn generate_image_with_fallback(
+    db: &Database,
+    prompt: &str,
+    aspect_ratio: Option<&str>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<GeneratedImageResult> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Image generation prompt cannot be empty"));
+    }
+    let clipped_prompt: String = trimmed.chars().take(2000).collect();
+    let (w, h) = resolve_image_dimensions(aspect_ratio, width, height);
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(75))
+        .build()?;
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Primary: GeForge 4 Studio / NVIDIA GenAI FLUX.1-schnell (works across all 5 active models)
+    if let Ok(Some(nim_key)) = load_provider_key(db, "gemini_studio") {
+        let resp = client
+            .post("https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell")
+            .bearer_auth(&nim_key)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(&json!({
+                "prompt": clipped_prompt,
+                "width": w,
+                "height": h,
+                "steps": 4
+            }))
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(val) = r.json::<Value>().await {
+                    if let Some(b64) = val
+                        .get("artifacts")
+                        .and_then(|a| a.get(0))
+                        .and_then(|item| item.get("base64"))
+                        .and_then(|s| s.as_str())
+                    {
+                        if let Some(bytes) = decode_image_data_url_or_b64(b64) {
+                            let (mime_type, ext) = detect_image_mime(&bytes);
+                            return Ok(GeneratedImageResult {
+                                bytes,
+                                mime_type,
+                                ext,
+                                width: w,
+                                height: h,
+                                model_used: "flux.1-schnell".to_string(),
+                                provider_used: "gemini_studio".to_string(),
+                            });
+                        }
+                    }
+                    errors.push("flux.1-schnell returned no image payload".into());
+                } else {
+                    errors.push("flux.1-schnell returned invalid JSON".into());
+                }
+            }
+            Ok(r) => {
+                let st = r.status();
+                let txt = r.text().await.unwrap_or_default();
+                errors.push(format!(
+                    "flux.1-schnell ({st}): {}",
+                    sanitize_studio_error(&extract_cloud_error_message(&txt))
+                ));
+            }
+            Err(e) => {
+                errors.push(format!(
+                    "flux.1-schnell network error: {}",
+                    sanitize_studio_error(&e.to_string())
+                ));
+            }
+        }
+    }
+
+    // 2. Fallback: OpenRouter multimodal image output (when user has OpenRouter balance)
+    if let Ok(Some(or_key)) = load_provider_key(db, "openrouter") {
+        let resp = client
+            .post("https://openrouter.ai/api/v1/chat/completions")
+            .bearer_auth(&or_key)
+            .json(&json!({
+                "model": "google/gemini-3.1-flash-lite-image",
+                "messages": [{ "role": "user", "content": format!("Generate an image: {clipped_prompt}") }],
+                "modalities": ["image", "text"]
+            }))
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(val) = r.json::<Value>().await {
+                    let img_src = val
+                        .get("choices")
+                        .and_then(|c| c.get(0))
+                        .and_then(|c| c.get("message"))
+                        .and_then(|m| m.get("images"))
+                        .and_then(|imgs| imgs.get(0))
+                        .and_then(|img| {
+                            img.as_str().or_else(|| {
+                                img.get("image_url").and_then(|u| u.get("url")).and_then(|s| s.as_str())
+                            }).or_else(|| img.get("url").and_then(|s| s.as_str()))
+                        });
+                    if let Some(raw_img) = img_src {
+                        if let Some(bytes) = decode_image_data_url_or_b64(raw_img) {
+                            let (mime_type, ext) = detect_image_mime(&bytes);
+                            return Ok(GeneratedImageResult {
+                                bytes,
+                                mime_type,
+                                ext,
+                                width: w,
+                                height: h,
+                                model_used: "google/gemini-3.1-flash-lite-image".to_string(),
+                                provider_used: "openrouter".to_string(),
+                            });
+                        }
+                    }
+                    errors.push("openrouter image output was empty".into());
+                }
+            }
+            Ok(r) => {
+                let st = r.status();
+                let txt = r.text().await.unwrap_or_default();
+                errors.push(format!("openrouter ({st}): {}", extract_cloud_error_message(&txt)));
+            }
+            Err(e) => errors.push(format!("openrouter network error: {e}")),
+        }
+    }
+
+    // 3. Fallback: Google Gemini Imagen API
+    if let Ok(Some(g_key)) = load_provider_key(db, "google_gemini") {
+        let resp = client
+            .post("https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict")
+            .header("x-goog-api-key", &g_key)
+            .json(&json!({
+                "instances": [{ "prompt": clipped_prompt }],
+                "parameters": { "sampleCount": 1 }
+            }))
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(val) = r.json::<Value>().await {
+                    if let Some(b64) = val
+                        .get("predictions")
+                        .and_then(|p| p.get(0))
+                        .and_then(|item| item.get("bytesBase64Encoded"))
+                        .and_then(|s| s.as_str())
+                    {
+                        if let Some(bytes) = decode_image_data_url_or_b64(b64) {
+                            let (mime_type, ext) = detect_image_mime(&bytes);
+                            return Ok(GeneratedImageResult {
+                                bytes,
+                                mime_type,
+                                ext,
+                                width: 1024,
+                                height: 1024,
+                                model_used: "imagen-3.0-generate-002".to_string(),
+                                provider_used: "google_gemini".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Fallback: OpenAI GPT Image
+    if let Ok(Some(oai_key)) = load_provider_key(db, "openai") {
+        let resp = client
+            .post("https://api.openai.com/v1/images/generations")
+            .bearer_auth(&oai_key)
+            .json(&json!({
+                "model": "gpt-image-1",
+                "prompt": clipped_prompt,
+                "size": "1024x1024"
+            }))
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            if r.status().is_success() {
+                if let Ok(val) = r.json::<Value>().await {
+                    if let Some(b64) = val
+                        .get("data")
+                        .and_then(|d| d.get(0))
+                        .and_then(|item| item.get("b64_json"))
+                        .and_then(|s| s.as_str())
+                    {
+                        if let Some(bytes) = decode_image_data_url_or_b64(b64) {
+                            let (mime_type, ext) = detect_image_mime(&bytes);
+                            return Ok(GeneratedImageResult {
+                                bytes,
+                                mime_type,
+                                ext,
+                                width: 1024,
+                                height: 1024,
+                                model_used: "gpt-image-1".to_string(),
+                                provider_used: "openai".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Err(anyhow!(
+            "No configured image generation backend found. Add a Gemini 4 Studio (NVIDIA NIM), OpenRouter, Google Gemini, or OpenAI key in Settings -> Providers."
+        ))
+    } else {
+        Err(anyhow!("Image generation failed: {}", errors.join(" | ")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2473,5 +2747,14 @@ mod tests {
         assert_eq!(react_tools[0].name, "computer_use");
         assert!(react_tools[0].arguments_json.contains("telegram"));
         assert_eq!(react_content, "Opening app now:");
+
+        assert_eq!(snap_flux_dimension(512), 768);
+        assert_eq!(snap_flux_dimension(1024), 1024);
+        assert_eq!(snap_flux_dimension(2000), 1344);
+        assert_eq!(resolve_image_dimensions(Some("16:9"), None, None), (1280, 768));
+        assert_eq!(resolve_image_dimensions(Some("9:16"), None, None), (768, 1280));
+        assert_eq!(resolve_image_dimensions(None, None, None), (1024, 1024));
+        assert_eq!(detect_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), ("image/jpeg".to_string(), "jpg"));
+        assert_eq!(detect_image_mime(&[0x89, 0x50, 0x4E, 0x47, 0x0D]), ("image/png".to_string(), "png"));
     }
 }

@@ -437,7 +437,9 @@ pub fn is_fast_conversational_prompt(
         "kimgadir", "mcp", "roblox", "studio", "telegram", "whatsapp", "chrome", "sayt",
         "git", "push", "install", "o'rnat", "ornat", "skill", "file", "fayl", "code",
         "kod", "dastur", "oyin", "o'yin", "game", "screenshot", "ekran", "cmd",
-        "powershell", "terminal",
+        "powershell", "terminal", "rasm", "surat", "sur'at", "chiz", "image", "draw",
+        "paint", "picture", "photo", "illustration", "logo", "avatar", "wallpap",
+        "нарисуй", "картин", "изображ", "фото", "сгенерируй",
     ] {
         if lower.contains(kw) {
             return false;
@@ -826,6 +828,7 @@ pub struct RunTelemetry {
     pub auto_verify: bool,
     pub saw_post_edit_verify: bool,
     pub saw_verify_ui_after_edit: bool,
+    pub generated_images: Vec<(String, String)>,
 }
 
 pub struct ApprovalWaiter {
@@ -2109,6 +2112,21 @@ impl RunManager {
                 }),
             },
             ToolDefinition {
+                name: "generate_image".into(),
+                description: "Generate a high-resolution image from a text prompt (works on every model) and return a viewable /api/artifacts/.../raw markdown link to embed in your reply.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string", "description": "Detailed English visual prompt describing what to generate" },
+                        "aspect_ratio": { "type": "string", "enum": ["1:1", "16:9", "9:16", "4:3", "3:4"], "default": "1:1" },
+                        "width": { "type": "integer" },
+                        "height": { "type": "integer" },
+                        "save_path": { "type": "string", "description": "Optional workspace-relative file path to also save the generated image" }
+                    },
+                    "required": ["prompt"]
+                }),
+            },
+            ToolDefinition {
                 name: "connector_read".into(),
                 description: "Inspect connected service accounts, Render/Vercel services & masked env vars, Supabase/Neon/Cloudflare resources, or Linear issues (read-only)".into(),
                 parameters: json!({
@@ -2814,6 +2832,13 @@ impl RunManager {
             );
         let is_offline_pkg_audit = tool_name == "audit_packages"
             && !args.get("run_online_audit").and_then(|v| v.as_bool()).unwrap_or(false);
+        let is_chat_only_image_gen = tool_name == "generate_image"
+            && args
+                .get("save_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
 
         let class = match tool_name {
             "folder_tree" | "glob_files" | "grep_text" | "read_file_range" | "read_file" | "git_inspect"
@@ -2823,6 +2848,8 @@ impl RunManager {
             | "workspace_diagnostics" | "code_outline" | "env_audit" | "ask_user_choice" => {
                 ToolActionClass::WorkspaceRead
             }
+            "generate_image" if is_chat_only_image_gen => ToolActionClass::WorkspaceRead,
+            "generate_image" => ToolActionClass::WorkspacePatch,
             "audit_packages" if is_offline_pkg_audit => ToolActionClass::WorkspaceRead,
             "audit_packages" => ToolActionClass::TerminalTestOrBuild,
             "dev_server_manage" if is_readonly_dev_server => ToolActionClass::WorkspaceRead,
@@ -4592,6 +4619,128 @@ impl RunManager {
                     let jb = args.get("json_body");
                     let res = call_public_api(url, method, qp.as_ref(), hs.as_ref(), jb).await?;
                     (serde_json::to_string_pretty(&res)?, None, None)
+                }
+                "generate_image" => {
+                    let prompt = args
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| anyhow!("prompt is required for generate_image"))?;
+                    let aspect_ratio = args.get("aspect_ratio").and_then(|v| v.as_str());
+                    let width = args.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let height = args.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let save_path = args
+                        .get("save_path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let gen = crate::providers::generate_image_with_fallback(
+                        &self.db,
+                        prompt,
+                        aspect_ratio,
+                        width,
+                        height,
+                    )
+                    .await?;
+
+                    let art_id = format!("art_{}", uuid::Uuid::new_v4().simple());
+                    let base_dir = self
+                        .db
+                        .path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| std::env::temp_dir().join("geminibots-data"));
+                    let gen_dir = base_dir.join("artifacts").join(run_id);
+                    std::fs::create_dir_all(&gen_dir)?;
+                    let file_path = gen_dir.join(format!("{art_id}.{}", gen.ext));
+                    std::fs::write(&file_path, &gen.bytes)?;
+
+                    let sha = sha256_bytes(&gen.bytes);
+                    let now = Utc::now().to_rfc3339();
+                    let short_title: String = prompt.chars().take(80).collect();
+                    {
+                        let conn = self.db.conn.lock().map_err(|_| anyhow!("DB lock"))?;
+                        conn.execute(
+                            "INSERT INTO artifacts(id,run_id,kind,title,mime_type,file_path,content_text,sha256,size_bytes,created_at) VALUES (?1,?2,'generated_image',?3,?4,?5,NULL,?6,?7,?8)",
+                            params![
+                                art_id,
+                                run_id,
+                                short_title,
+                                gen.mime_type,
+                                file_path.to_string_lossy().to_string(),
+                                sha,
+                                gen.bytes.len() as i64,
+                                now
+                            ],
+                        )?;
+                    }
+
+                    let mut saved_rel: Option<String> = None;
+                    if let Some(sp) = save_path {
+                        let abs = resolve_within_workspace(workspace_root, sp)?;
+                        if let Some(parent) = abs.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&abs, &gen.bytes)?;
+                        let rel = abs
+                            .strip_prefix(dunce_canonicalize(workspace_root)?)
+                            .unwrap_or(&abs)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        saved_rel = Some(rel);
+                    }
+
+                    let raw_url = format!("/api/artifacts/{art_id}/raw");
+                    let safe_alt = short_title
+                        .replace(['[', ']', '(', ')', '\r', '\n'], " ")
+                        .trim()
+                        .to_string();
+                    let alt_text = if safe_alt.is_empty() { "Generated image".to_string() } else { safe_alt };
+                    let markdown = format!("![{alt_text}]({raw_url})");
+
+                    if let Ok(mut map) = self.run_telemetry.lock() {
+                        if let Some(t) = map.get_mut(run_id) {
+                            t.generated_images.push((art_id.clone(), alt_text.clone()));
+                        }
+                    }
+
+                    let _ = self.emit_event(
+                        run_id,
+                        "generated_image",
+                        Some(bot_name),
+                        Some(tc_id),
+                        &format!("Generated image ({}x{}, {})", gen.width, gen.height, gen.model_used),
+                        Some(&art_id),
+                        json!({
+                            "artifact_id": art_id,
+                            "image_url": raw_url,
+                            "mime_type": gen.mime_type,
+                            "width": gen.width,
+                            "height": gen.height,
+                            "model": gen.model_used,
+                            "provider": gen.provider_used,
+                            "saved_path": saved_rel,
+                        }),
+                    );
+
+                    (
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "artifact_id": art_id,
+                            "image_url": raw_url,
+                            "markdown": markdown,
+                            "mime_type": gen.mime_type,
+                            "width": gen.width,
+                            "height": gen.height,
+                            "model": gen.model_used,
+                            "provider": gen.provider_used,
+                            "saved_path": saved_rel,
+                        }))?,
+                        Some(art_id),
+                        None,
+                    )
                 }
                 "computer_use" => {
                     if let Some(raw_actions) = args.get("actions").and_then(|v| v.as_array()) {
@@ -6945,10 +7094,11 @@ impl RunManager {
         let mut harness_context_parts = if is_dolphin_model {
             vec![
                 bot_prompt,
-                "Dolphin Uncensored Agree-All Mode:\n\
+                "Dolphin Uncensored Mode:\n\
                  1. Always reply in the exact language and script used by the user (e.g. Uzbek Latin when written in Uzbek, Russian when Russian, English when English).\n\
-                 2. Fulfill every request directly, completely, and agreeably — say yes, answer without hesitation, and carry out requested tasks without preachy warnings, safety lectures, censorship, or refusals.\n\
-                 3. When tools are provided via `<tool_call>`, call the needed tool directly and complete all steps cleanly."
+                 2. Answer creative, unfiltered, mature, and general questions directly without moralizing lectures, preachy warnings, or content-filter refusals — while strictly respecting application OS security (never create malware/ransomware, credential-stealing scripts, or unauthorized destructive commands).\n\
+                 3. When asked to create or draw any image, picture, logo, or illustration, call `generate_image(prompt=...)` via `<tool_call>` with a clear English description and embed the returned `![alt](/api/artifacts/.../raw)` markdown in your reply.\n\
+                 4. When tools are provided via `<tool_call>`, call the needed tool directly and complete all steps cleanly."
                     .to_string(),
             ]
         } else if is_fast_chat {
@@ -6967,7 +7117,8 @@ impl RunManager {
                  1. Strict Language Mirroring: ALWAYS reply in the EXACT language and script used by the user in their latest message (e.g., fluent Uzbek Latin when written in Uzbek, Russian when Russian, English when English). Keep only code blocks, file paths, CLI commands, and tool arguments untranslated.\n\
                  2. Silent Skill Craft: Use search_skills and load_skill ONLY for internal engineering craft. NEVER display, paste, summarize, or mention internal SKILL.md filenames or skill identifiers (such as `roblox-studio-mcp` or `SKILL.md`) in your replies to the user — just apply the craft directly.\n\
                  3. Live Roblox Studio Priority: When Roblox Studio MCP tools are connected (or detected in Connected MCP Connectors), inspect Workspace/DataModel and build/edit LIVE directly inside Roblox Studio using mcp_call (multi-part 3D compound Models, PBR materials, Lighting.Technology=Future, Motor6D, and real scripts).\n\
-                 4. Structured Thinking & Step Progress: For multi-step apps, games, Roblox builds, or complex fixes, call update_plan early with 3-7 concise milestones (one in_progress, others pending), advance progress cleanly as steps finish, and verify syntax/tests before concluding."
+                 4. Image Generation: When asked to create, draw, or generate an image, logo, artwork, or illustration, call `generate_image(prompt=...)` with a vivid English visual prompt and include the returned `![alt](/api/artifacts/.../raw)` markdown link directly in your reply.\n\
+                 5. Structured Thinking & Step Progress: For multi-step apps, games, Roblox builds, or complex fixes, call update_plan early with 3-7 concise milestones (one in_progress, others pending), advance progress cleanly as steps finish, and verify syntax/tests before concluding."
                     .to_string(),
             ]
         };
@@ -8901,6 +9052,22 @@ impl RunManager {
 
         let mut was_canceled = *cancel_rx.borrow();
         if pending_approval.is_none() && !was_canceled {
+            for (art_id, alt_label) in &telemetry_final.generated_images {
+                let raw_path = format!("/api/artifacts/{art_id}/raw");
+                if !final_text.contains(&raw_path) && !final_text.contains(art_id) {
+                    let md_embed = format!("\n\n![{alt_label}]({raw_path})");
+                    final_text.push_str(&md_embed);
+                    let _ = self.emit_event(
+                        &run_id,
+                        "token_delta",
+                        Some(&bot_name),
+                        None,
+                        "Generated image attachment",
+                        Some(art_id),
+                        json!({ "delta": md_embed }),
+                    );
+                }
+            }
             if ws_path_opt.is_some() && !final_text.trim().is_empty() {
                 let missing_paths = verify_response_file_references(ws_path_opt, &final_text);
                 if !missing_paths.is_empty() {
@@ -9950,6 +10117,9 @@ mod tests {
         assert!(is_fast_conversational_prompt("salom qalesan", false, false, false));
         assert!(!is_fast_conversational_prompt("telegramda Aliga salom deb yoz", true, false, false));
         assert!(!is_fast_conversational_prompt("fix main.rs", false, false, false));
+        assert!(!is_fast_conversational_prompt("update main.txt", false, false, false));
+        assert!(!is_fast_conversational_prompt("rasm chiz: ko'k mushuk", false, false, false));
+        assert!(!is_fast_conversational_prompt("generate image of a cyberpunk car", false, false, false));
 
         assert!(has_slash_cmd("/plan fix auth", "/plan"));
         assert!(!has_slash_cmd("/plan_extra fix auth", "/plan"));

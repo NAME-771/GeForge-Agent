@@ -73,7 +73,7 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 pub use crate::devtools::{PreviewManager, PreviewSessionInfo};
 
@@ -136,7 +136,20 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            let s = origin.to_str().unwrap_or("").trim().to_ascii_lowercase();
+            s == "tauri://localhost"
+                || s == "http://tauri.localhost"
+                || s == "https://tauri.localhost"
+                || s == "http://127.0.0.1"
+                || s == "https://127.0.0.1"
+                || s == "http://localhost"
+                || s == "https://localhost"
+                || s.starts_with("http://127.0.0.1:")
+                || s.starts_with("https://127.0.0.1:")
+                || s.starts_with("http://localhost:")
+                || s.starts_with("https://localhost:")
+        }))
         .allow_methods(Any)
         .allow_headers(Any);
 

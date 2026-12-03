@@ -77,4 +77,18 @@ describe('Streaming-safe Markdown, Sanitizer & Tree Parser', () => {
     expect(mixed.filter((s) => s.kind === 'context_tag').map((s) => s.text)).toEqual(['@port']);
     expect(mixed.filter((s) => s.kind === 'bot_mention').map((s) => s.text)).toEqual(['@Planner']);
   });
+
+  it('renders local generated artifact images cleanly while blocking unsafe external/script image URLs', () => {
+    const out = renderSafeMarkdown(
+      'Here is your art:\n\n![Cyber Cat](/api/artifacts/art_abc123/raw)\n\n![Bad Tracker](https://evil.example/pixel.png)',
+      false,
+      [],
+      (u) => `http://127.0.0.1:43111${u}?token=tok_1`,
+    );
+    expect(out).toContain('<img src="http://127.0.0.1:43111/api/artifacts/art_abc123/raw?token=tok_1"');
+    expect(out).not.toContain('https://evil.example/pixel.png');
+    const jsImg = renderSafeMarkdown('![XSS](javascript:alert(1)) <img src="x" onerror="alert(1)">', false);
+    expect(jsImg).not.toContain('<img');
+    expect(jsImg).toContain('&lt;img');
+  });
 });

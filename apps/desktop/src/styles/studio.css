@@ -902,6 +902,20 @@ select:focus-visible {
   color: var(--accent-blue);
 }
 
+.reading-prose img.generated-chat-image,
+.reading-prose img {
+  display: block;
+  max-width: min(100%, 480px);
+  max-height: 480px;
+  width: auto;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  margin: 10px 0;
+  background: var(--surface);
+  object-fit: contain;
+}
+
 /* Monochrome Activity & Thinking Drawers */
 .studio-progress-bar {
   height: 2px;
